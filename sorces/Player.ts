@@ -143,9 +143,11 @@ class Sikou implements Player {
   private josekiActive: boolean = false;
   // 選んだ戦法
   private josekiPlan: JosekiPlan | null = null;
-  // 計画リストを、この対局での手番から見た手（Te）にしたもの
+  // 計画を先頭からたどるカーソル
+  private planCursor: PlanCursor | null = null;
+  // 今の区間（分岐から次の分岐まで）の手
   private planMoves: Te[] = [];
-  // 計画リストの各手を指し終えたか
+  // 今の区間の各手を指し終えたか
   private planDone: boolean[] = [];
   // マージン判定で計画手を却下した回数
   private planRejects: number = 0;
@@ -218,9 +220,8 @@ class Sikou implements Player {
     const plan: JosekiPlan | null = Joseki.selectPlan(k.teban);
     if(plan === null) return;
     this.josekiPlan = plan;
-    this.planMoves = Joseki.buildPlanMoves(plan, k, k.teban);
-    this.planDone = new Array(this.planMoves.length).fill(false);
-    this.josekiActive = this.planMoves.length > 0;
+    this.planCursor = new PlanCursor(plan, k, k.teban);
+    this.josekiActive = true;
     console.log(`（定跡：${plan.name}を選択）`);
   }
 
@@ -249,7 +250,8 @@ class Sikou implements Player {
     ・違う場合は、候補を指した後の局面を「最善評価−マージン」を境目に絞った窓で探索し、
       それ以上の評価があれば採用、なければ却下（却下が続いたら計画をやめる）
     ・次の場合は計画をやめる：手数の上限を超えた、王手をかけられている、
-      駒の取り合いが起きた（どちらかに持駒がある）、計画を全部指し終えた */
+      駒の取り合いが起きた（どちらかに持駒がある）、計画を全部指し終えた、
+      分岐の条件に当てはまる枝がない */
   private choosePlanTe(k: Kyokumen, bestTe: Te, bestEva: number): Te | null {
     if(!this.josekiInitialized) this.initJoseki(k);
     if(!this.josekiActive) return null;
@@ -274,14 +276,23 @@ class Sikou implements Player {
       }
     }
 
-    // まだ指していない手のうち、今指せる最初の手を探す
+    // 今の区間の手をすべて指し終えていたら、次の区間に進む
+    // （区間の先頭が分岐なら、ここで今の盤を見て枝を選ぶ）
+    while(this.planDone.every(d => d)) {
+      const segment: Te[] | null = this.planCursor!.nextSegment(k);
+      if(segment === null) {
+        this.stopJoseki(this.planCursor!.noBranchMatched ? '分岐の条件に当てはまる枝がない' : '計画を全部指し終えた');
+        return null;
+      }
+      this.planMoves = segment;
+      this.planDone = new Array(segment.length).fill(false);
+    }
+
+    // 今の区間でまだ指していない手のうち、今指せる最初の手を探す
     const legalTe: Te[] = GenerateMoves.generateLegalMoves(k);
     let candidate: Te | null = null;
-    let remaining: number = 0;
-    for(let i: number = 0; i < this.planMoves.length; i++) {
+    for(let i: number = 0; i < this.planMoves.length && candidate === null; i++) {
       if(this.planDone[i]) continue;
-      remaining++;
-      if(candidate !== null) continue;
       for(let j: number = 0; j < legalTe.length; j++) {
         if(this.planMoves[i].equals(legalTe[j])) {
           // 取る駒などは実際の局面のものを使うため、合法手のほうを候補にする
@@ -289,10 +300,6 @@ class Sikou implements Player {
           break;
         }
       }
-    }
-    if(remaining === 0) {
-      this.stopJoseki('計画を全部指し終えた');
-      return null;
     }
     // 残っている手がどれも今は指せない（次の手番で指せるようになるかもしれない）
     if(candidate === null) return null;
