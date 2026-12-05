@@ -234,7 +234,7 @@ class Kyokumen {
   // CSA形式の棋譜ファイル文字列
   static readonly csaKomaTbl: string[] = [
     "   ", "FU", "KY", "KE", "GI", "KI", "KA", "HI",
-    "OU", "TO", "NY", "NK ", "NG", "", "UM", "RY",
+    "OU", "TO", "NY", "NK", "NG", "", "UM", "RY",
     "", "+FU", "+KY", "+KE", "+GI", "+KI", "+KA", "+HI",
     "+OU", "+TO", "+NY", "+NK", "+NG", "", "+UM", "+RY",
     "", "-FU", "-KY", "-KE", "-GI", "-KI", "-KA", "-HI",
