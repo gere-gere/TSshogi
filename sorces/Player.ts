@@ -103,7 +103,8 @@ class Human implements Player {
 interface SikouConfig {
   // 読み深度（実装済み）
   depth: number;
-  // 定跡を使う手数の上限。0なら定跡を使わない（未実装）
+  // 定跡（計画リスト）を使う手数の上限（対局開始からの手数。先手の初手が1手目）。
+  // 0なら定跡を使わない
   josekiMaxTe: number;
   // 詰将棋ルーチン（詰探索）で読む手数の上限。0なら詰将棋ルーチンを使わない（実装済み）
   tsumeDepth: number;
@@ -121,14 +122,35 @@ class Sikou implements Player {
   // 省略された項目に使われる既定値
   static readonly DEFAULT_CONFIG: SikouConfig = {
     depth: 4,
-    josekiMaxTe: 0,
+    josekiMaxTe: 40,
     tsumeDepth: 7,
     ttBits: 20
   };
 
+  // 計画手を採用する条件の余裕（通常探索の最善評価から、これだけ低くても採用する）。歩1枚分
+  static readonly JOSEKI_MARGIN = 100;
+  // 計画手がマージン判定でこの回数却下されたら、計画をやめる
+  static readonly JOSEKI_REJECT_MAX = 3;
+
   private readonly config: SikouConfig;
   // 置換表。使わない設定の場合はnull
   private readonly tt: TranspositionTable | null;
+
+  // ---- 定跡（計画リスト）の状態 ----
+  // 計画の準備をしたか（最初のgetNextTeで一度だけ行う）
+  private josekiInitialized: boolean = false;
+  // 計画を使っている最中か
+  private josekiActive: boolean = false;
+  // 選んだ戦法
+  private josekiPlan: JosekiPlan | null = null;
+  // 計画リストを、この対局での手番から見た手（Te）にしたもの
+  private planMoves: Te[] = [];
+  // 計画リストの各手を指し終えたか
+  private planDone: boolean[] = [];
+  // マージン判定で計画手を却下した回数
+  private planRejects: number = 0;
+  // このプレイヤーが指した手の数
+  private ownMoves: number = 0;
 
   // 一部の項目だけを指定してもよい。省略した項目はDEFAULT_CONFIGの値となる。
   constructor(config: Partial<SikouConfig> = {}) {
@@ -173,9 +195,131 @@ class Sikou implements Player {
 
     let te: Te = new Te(0, new Position(0, 0), new Position(0, 0), false, Koma.EMPTY);
     const eva = this.negaMax(te, k, -Sikou.INFINITE, Sikou.INFINITE , 0, this.config.depth);
+
+    // 定跡（計画リスト）の手が使えるなら、そちらを優先する
+    const planTe: Te | null = this.choosePlanTe(k, te, eva);
+    if(planTe !== null) te = planTe;
+    this.markPlanDone(te);
+    this.ownMoves++;
+
     const end: number = Date.now();
     console.log(`（探索時間：${end - start} ms　評価値：${Math.floor(eva)}）`);
     return te;
+  }
+
+  // ---- 定跡（計画リスト） ----
+
+  // 最初の手番で一度だけ呼ばれ、戦法を選んで計画リストを準備する。
+  // 自分の駒が初期配置のままの場合（＝対局の最初から指している場合）だけ計画を使う。
+  private initJoseki(k: Kyokumen): void {
+    this.josekiInitialized = true;
+    if(this.config.josekiMaxTe <= 0) return;
+    if(!Joseki.isOwnSideInitial(k, k.teban)) return;
+    const plan: JosekiPlan = Joseki.selectPlan();
+    this.josekiPlan = plan;
+    this.planMoves = Joseki.buildPlanMoves(plan, k, k.teban);
+    this.planDone = new Array(this.planMoves.length).fill(false);
+    this.josekiActive = this.planMoves.length > 0;
+    console.log(`（定跡：${plan.name}を選択）`);
+  }
+
+  // 計画をやめる（理由を表示する）
+  private stopJoseki(reason: string): void {
+    this.josekiActive = false;
+    const name: string = this.josekiPlan !== null ? this.josekiPlan.name : '';
+    console.log(`（定跡：${name}の計画を終了　理由：${reason}）`);
+  }
+
+  // 指した手が計画リストの手と同じなら、その手を指し終えたことにする
+  // （探索で選んだ手が、たまたま計画の手と同じだった場合も含む）
+  private markPlanDone(te: Te): void {
+    for(let i: number = 0; i < this.planMoves.length; i++) {
+      if(!this.planDone[i] && this.planMoves[i].equals(te)) {
+        this.planDone[i] = true;
+        return;
+      }
+    }
+  }
+
+  /* 計画リストから指す手を選ぶ。使わない場合は null を返す。
+    bestTe, bestEva は通常探索の結果（最善手とその評価値）。
+    ・計画リストのうち、まだ指していない手で、今指せる最初の手を候補とする
+    ・候補が最善手と同じならそのまま採用
+    ・違う場合は、候補を指した後の局面を「最善評価−マージン」を境目に絞った窓で探索し、
+      それ以上の評価があれば採用、なければ却下（却下が続いたら計画をやめる）
+    ・次の場合は計画をやめる：手数の上限を超えた、王手をかけられている、
+      駒の取り合いが起きた（どちらかに持駒がある）、計画を全部指し終えた */
+  private choosePlanTe(k: Kyokumen, bestTe: Te, bestEva: number): Te | null {
+    if(!this.josekiInitialized) this.initJoseki(k);
+    if(!this.josekiActive) return null;
+
+    // 対局開始からの手数（これから指す手が何手目か）。計画は初期配置から始めているので、
+    // 自分の指した手の数から求められる
+    const teNum: number = this.ownMoves * 2 + (k.teban === SENTE ? 1 : 2);
+    if(teNum > this.config.josekiMaxTe) {
+      this.stopJoseki('手数の上限');
+      return null;
+    }
+    if(GenerateMoves.isGyokuAttacked(k, k.teban)) {
+      this.stopJoseki('王手をかけられた');
+      return null;
+    }
+    for(let side: number = 0; side < 2; side++) {
+      for(let koma: number = Koma.FU; koma <= Koma.HI; koma++) {
+        if(k.hand[side][koma] !== 0) {
+          this.stopJoseki('駒の取り合いが起きた');
+          return null;
+        }
+      }
+    }
+
+    // まだ指していない手のうち、今指せる最初の手を探す
+    const legalTe: Te[] = GenerateMoves.generateLegalMoves(k);
+    let candidate: Te | null = null;
+    let remaining: number = 0;
+    for(let i: number = 0; i < this.planMoves.length; i++) {
+      if(this.planDone[i]) continue;
+      remaining++;
+      if(candidate !== null) continue;
+      for(let j: number = 0; j < legalTe.length; j++) {
+        if(this.planMoves[i].equals(legalTe[j])) {
+          // 取る駒などは実際の局面のものを使うため、合法手のほうを候補にする
+          candidate = legalTe[j];
+          break;
+        }
+      }
+    }
+    if(remaining === 0) {
+      this.stopJoseki('計画を全部指し終えた');
+      return null;
+    }
+    // 残っている手がどれも今は指せない（次の手番で指せるようになるかもしれない）
+    if(candidate === null) return null;
+
+    // 最善手と同じなら、確認するまでもなく採用
+    if(candidate.equals(bestTe)) {
+      console.log(`（定跡：${this.josekiPlan!.name}の計画手）`);
+      return candidate;
+    }
+
+    // 候補を指した後の局面を、境目（最善評価−マージン）に絞った窓で探索する。
+    // 相手側から見ると「−境目 以下になるか」を調べることになる
+    const threshold: number = bestEva - Sikou.JOSEKI_MARGIN;
+    k.move(candidate);
+    k.teban = k.teban === SENTE ? GOTE : SENTE;
+    const dummy: Te = new Te(0, new Position(0, 0), new Position(0, 0), false, Koma.EMPTY);
+    const score: number = -this.negaMax(dummy, k, -threshold, -threshold + 1, 1, this.config.depth);
+    k.back(candidate);
+    k.teban = k.teban === SENTE ? GOTE : SENTE;
+
+    if(score >= threshold) {
+      console.log(`（定跡：${this.josekiPlan!.name}の計画手　最善手の評価値との差は${Sikou.JOSEKI_MARGIN}以内）`);
+      return candidate;
+    }
+    this.planRejects++;
+    console.log(`（定跡：計画手 ${candidate.toString().trim()} は評価が低いため見送り（${this.planRejects}回目））`);
+    if(this.planRejects >= Sikou.JOSEKI_REJECT_MAX) this.stopJoseki('計画手の見送りが続いた');
+    return null;
   }
 
   // 入れ物となるteを受け取り、評価が最大となるTeを格納する
