@@ -70,29 +70,69 @@ class Main {
     return Main.SENNICHITE_DRAW;
   }
 
-  // 起動時に呼び出されるメイン関数
-  // 引数としてPlyer情報を受け取る
-  static main(sente?: string, gote?: string): void {
-    // プレイヤー情報の処理。senteだけ受け取りgoteが省略された場合は
-    // goteはAIとする。両方とも省略されている場合は
-    // sente：Human、gote：AIとする。
-    if(!sente && !gote) {
-      this.player[0] = new Human();
-      this.player[1] = new Sikou();
-    } else if(sente && !gote) {
-      this.player[0] = sente.toUpperCase() === 'HUMAN' ? new Human() : new Sikou();
-      this.player[1] = new Sikou();
-    } else {
-      this.player[0] = sente?.toUpperCase() === 'HUMAN' ? new Human() : new Sikou();
-      this.player[1] = gote?.toUpperCase() === 'HUMAN' ? new Human() : new Sikou();
+  // 起動時オプションの説明
+  static readonly USAGE: string = [
+    '使い方: node TSshogi.js [オプション] [棋譜ファイル名]',
+    '',
+    '  --sente=ai|human   先手をAIにするか人間にするか（省略時は human）',
+    '  --gote=ai|human    後手をAIにするか人間にするか（省略時は ai）',
+    '  --help             この説明を表示して終了',
+    '',
+    '  棋譜ファイル名     ../kifu/ にあるCSA形式の棋譜を読み込み、その局面から始める',
+    '',
+    '  例）node TSshogi.js --sente=ai --gote=human'
+  ].join('\n');
+
+  /* 起動時オプション（コマンドラインの引数）を解析する。
+    「--」で始まるものはオプション、それ以外は棋譜ファイル名として扱う。
+    誤りがあれば説明を表示して null を返す。 */
+  static parseArgs(args: string[]): { sente: string, gote: string, kifu: string | null } | null {
+    const result: { sente: string, gote: string, kifu: string | null } = { sente: 'human', gote: 'ai', kifu: null };
+    for(let i: number = 0; i < args.length; i++) {
+      const arg: string = args[i];
+      if(arg === '--help') {
+        console.log(Main.USAGE);
+        return null;
+      }
+      if(arg.startsWith('--')) {
+        const eq: number = arg.indexOf('=');
+        const name: string = eq < 0 ? arg : arg.substring(0, eq);
+        const value: string = eq < 0 ? '' : arg.substring(eq + 1).toLowerCase();
+        if((name === '--sente' || name === '--gote') && (value === 'ai' || value === 'human')) {
+          if(name === '--sente') result.sente = value; else result.gote = value;
+          continue;
+        }
+        console.log(`オプションが正しくありません: ${arg}\n`);
+        console.log(Main.USAGE);
+        return null;
+      }
+      if(result.kifu !== null) {
+        console.log(`棋譜ファイル名は1つだけ指定できます: ${arg}\n`);
+        console.log(Main.USAGE);
+        return null;
+      }
+      result.kifu = arg;
     }
+    return result;
+  }
+
+  // 起動時に呼び出されるメイン関数
+  // 先手・後手のプレイヤー（'ai' か 'human'）と棋譜ファイル名は、起動時オプションで指定する。
+  // （引数 sente, gote を渡した場合は、起動時オプションより優先する。ライブラリとして呼ぶ場合用）
+  static main(sente?: string, gote?: string): void {
+    const options = Main.parseArgs(process.argv.slice(2));
+    if(options === null) return;
+    const senteName: string = (sente ?? options.sente).toLowerCase();
+    const goteName: string = (gote ?? options.gote).toLowerCase();
+    this.player[0] = senteName === 'human' ? new Human() : new Sikou();
+    this.player[1] = goteName === 'human' ? new Human() : new Sikou();
 
     const k: Kyokumen = new Kyokumen();
-    if (!process.argv[2]) {
+    if (options.kifu === null) {
       k.teban = SENTE;
       k.ban = this.shokiBanmen;
     } else {
-      const filename: string = process.argv[2];
+      const filename: string = options.kifu;
       let kifu: string[];
       const kifuStr: string = fs.readFileSync('../kifu/' + filename, 'utf-8');
       kifu = kifuStr.split('\n');
