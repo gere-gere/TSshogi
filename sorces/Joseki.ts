@@ -1,11 +1,12 @@
 /* 定跡（序盤の駒組みの計画）を扱うクラス
 
-  現段階では、戦法ごとに「自分がやりたい手を順番に並べたリスト（計画リスト）」だけを持つ。
-  相手の応手を含む定跡手順（局面ハッシュ表）は、後で lines などの項目として追加する予定。
+  戦法ごとに「自分がやりたい手を順番に並べたリスト（計画リスト）」だけを持つ。
+  相手の応手を含む定跡手順（局面ハッシュ表）は、応手の分岐が多すぎて
+  軽量ライブラリでは現実的でないため、持たない（廃止または、ずっと後回し）。
 
   ・手はUSI形式で書く（例：７六歩は "7g7f"、成りは末尾に "+"、打つ手は "P*5e"）。
     筋は数字、段は a～i（a が一段目、i が九段目）。
-  ・先手から見た手だけを書く。後手で使うときは、盤を180度回して座標を変換する。
+  ・先手用と後手用は別々の計画として、実際の盤の座標で書く（盤を回して流用はしない）。
   ・計画リストは相手の手を含まない。相手が何を指しても、
     リストのうち「今指せる最初の手」を優先して指していく。
 
@@ -20,16 +21,20 @@ interface JosekiPlan {
   id: string;
   // 表示用の名前
   name: string;
-  // 先手から見た、やりたい手の順序つきリスト（USI形式）
+  // どちらの手番で使う計画か
+  side: 'sente' | 'gote';
+  // やりたい手の順序つきリスト（USI形式、実際の盤の座標）
   plan: string[];
 }
 
 class Joseki {
   // 戦法の一覧
+  // ※矢倉棒銀（先手）は動作確認用の仮データ。正式な手順は後で差し替える
   static readonly PLANS: JosekiPlan[] = [
     {
       id: 'yagura-bougin',
       name: '矢倉棒銀',
+      side: 'sente',
       plan: [
         '7g7f', // ７六歩
         '6g6f', // ６六歩（先に角道を止める。６八銀を先にすると、角交換されたときに８八の角に紐がない）
@@ -60,17 +65,15 @@ class Joseki {
     P: 1, L: 2, N: 3, S: 4, G: 5, B: 6, R: 7
   };
 
-  /* USI形式の手を、指定した手番から見た「指し手の骨組み」に変換する。
-    後手の場合は盤を180度回す（筋も段も 10 から引く）。
+  /* USI形式の手を「指し手の骨組み」に変換する。
     駒の種類や取る駒は局面によるので、ここでは決めない。
     書式が正しくなければ null を返す。 */
-  static parseUsi(usi: string, teban: number):
+  static parseUsi(usi: string):
     { from: Position, to: Position, promote: boolean, drop: number } | null {
-    const flip = (n: number): number => (teban === SENTE ? n : 10 - n);
     const toSuji: number = parseInt(usi.charAt(2));
     const toDan: number = usi.charCodeAt(3) - 'a'.charCodeAt(0) + 1;
     if (Number.isNaN(toSuji) || toSuji < 1 || toSuji > 9 || toDan < 1 || toDan > 9) return null;
-    const to: Position = new Position(flip(toSuji), flip(toDan));
+    const to: Position = new Position(toSuji, toDan);
 
     // 打つ手（例："P*5e"）
     if (usi.charAt(1) === '*') {
@@ -83,7 +86,7 @@ class Joseki {
     const fromSuji: number = parseInt(usi.charAt(0));
     const fromDan: number = usi.charCodeAt(1) - 'a'.charCodeAt(0) + 1;
     if (Number.isNaN(fromSuji) || fromSuji < 1 || fromSuji > 9 || fromDan < 1 || fromDan > 9) return null;
-    const from: Position = new Position(flip(fromSuji), flip(fromDan));
+    const from: Position = new Position(fromSuji, fromDan);
     return { from: from, to: to, promote: usi.charAt(4) === '+', drop: 0 };
   }
 
@@ -121,7 +124,7 @@ class Joseki {
     const work: Kyokumen = k.clone();
     const result: Te[] = [];
     for (let i: number = 0; i < plan.plan.length; i++) {
-      const p = Joseki.parseUsi(plan.plan[i], teban);
+      const p = Joseki.parseUsi(plan.plan[i]);
       if (p === null) {
         console.log(`（定跡データの書式エラー：${plan.name} の ${i + 1} 手目 "${plan.plan[i]}"）`);
         break;
@@ -143,8 +146,12 @@ class Joseki {
     return result;
   }
 
-  // 戦法を1つ選ぶ（現在は全戦法からランダム。後手は相手の初手を見て選ぶ形に今後する）
-  static selectPlan(): JosekiPlan {
-    return Joseki.PLANS[Math.floor(Math.random() * Joseki.PLANS.length)];
+  // 指定した手番用の戦法から1つをランダムに選ぶ。その手番用の戦法がなければ null
+  // （後手は相手の初手を見て選ぶ形に今後する）
+  static selectPlan(teban: number): JosekiPlan | null {
+    const side: string = teban === SENTE ? 'sente' : 'gote';
+    const list: JosekiPlan[] = Joseki.PLANS.filter(p => p.side === side);
+    if (list.length === 0) return null;
+    return list[Math.floor(Math.random() * list.length)];
   }
 }

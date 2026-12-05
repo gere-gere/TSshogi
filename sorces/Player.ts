@@ -215,7 +215,8 @@ class Sikou implements Player {
     this.josekiInitialized = true;
     if(this.config.josekiMaxTe <= 0) return;
     if(!Joseki.isOwnSideInitial(k, k.teban)) return;
-    const plan: JosekiPlan = Joseki.selectPlan();
+    const plan: JosekiPlan | null = Joseki.selectPlan(k.teban);
+    if(plan === null) return;
     this.josekiPlan = plan;
     this.planMoves = Joseki.buildPlanMoves(plan, k, k.teban);
     this.planDone = new Array(this.planMoves.length).fill(false);
