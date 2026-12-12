@@ -33,29 +33,36 @@ class GenerateMoves {
   // Positionを生成せず、筋と段を数値のまま扱うことで軽量化している
   static isGyokuAttacked(k, teban) {
     const gyokuPosition = k.searchGyoku(teban);
-    const gyokuSuji = gyokuPosition.suji;
-    const gyokuDan = gyokuPosition.dan;
-    // 玉の周辺（桂馬飛びを含む）から相手の駒が利いていたら王手
+    return this.isSquareAttacked(k, gyokuPosition.suji, gyokuPosition.dan, teban);
+  }
+  // (suji, dan)のマスに、tebanの相手側の駒が利いているかを判定する。
+  // 王手の判定（isGyokuAttacked）のほか、評価関数で相手玉の周りのマスへの利きを数えるのにも使う。
+  // 飛び利きを調べる際、teban側の玉はさえぎる駒として扱わない（すり抜ける）。
+  // 玉の隣のマスを調べるとき、玉の向こう側から来る飛び利きも、玉の退路を塞いでいると見なすため。
+  // 王手の判定では玉のマス自体を調べるので、この扱いは結果に影響しない。
+  static isSquareAttacked(k, targetSuji, targetDan, teban) {
+    const selfGyoku = teban + Koma.OU;
+    // 周辺（桂馬飛びを含む）から相手の駒が利いていたら真
     for (let direct = 0; direct <= 11; direct++) {
-      const koma = k.getKoma(gyokuSuji - Koma.diffSuji[direct], gyokuDan - Koma.diffDan[direct]);
+      const koma = k.getKoma(targetSuji - Koma.diffSuji[direct], targetDan - Koma.diffDan[direct]);
       if (Koma.isEnemy(teban, koma) && Koma.canMove(koma, direct)) return true;
     }
-    // 玉周りの８方向からの飛び利きがあったら王手
+    // ８方向からの飛び利きがあったら真
     for (let direct = 0; direct <= 7; direct++) {
       const diffSuji = Koma.diffSuji[direct];
       const diffDan = Koma.diffDan[direct];
-      let suji = gyokuSuji - diffSuji;
-      let dan = gyokuDan - diffDan;
-      // 盤内にいる間、玉から離れる方向に一マスずつ調べる
+      let suji = targetSuji - diffSuji;
+      let dan = targetDan - diffDan;
+      // 盤内にいる間、調べるマスから離れる方向に一マスずつ調べる
       while (suji >= 1 && suji <= 9 && dan >= 1 && dan <= 9) {
         const koma = k.ban[suji][dan];
-        if (koma !== Koma.EMPTY) {
-          // 相手の駒でさえぎられていて、その駒がその方向に飛べるなら王手
+        if (koma !== Koma.EMPTY && koma !== selfGyoku) {
+          // 相手の駒でさえぎられていて、その駒がその方向に飛べるなら利きがある
           if (Koma.isEnemy(teban, koma) && Koma.canJump(koma, direct)) return true;
-          // 味方駒、または王手ではない相手の駒でさえぎられていたのでこの方向は問題なし
+          // 味方駒、または飛べない相手の駒でさえぎられていたのでこの方向は利きなし
           break;
         }
-        // 駒がなかったので一マス進める
+        // 駒がなかった（またはteban側の玉だった）ので一マス進める
         suji -= diffSuji;
         dan -= diffDan;
       }
@@ -312,6 +319,248 @@ class GenerateMoves {
     return false;
   }
 }
+/* 定跡（序盤の駒組みの計画）を扱うクラス
+
+  戦法ごとに「自分がやりたい手を順番に並べたリスト（計画リスト）」だけを持つ。
+  相手の応手を含む定跡手順（局面ハッシュ表）は、応手の分岐が多すぎて
+  軽量ライブラリでは現実的でないため、持たない（廃止または、ずっと後回し）。
+
+  ・手はUSI形式で書く（例：７六歩は "7g7f"、成りは末尾に "+"、打つ手は "P*5e"）。
+    筋は数字、段は a～i（a が一段目、i が九段目）。
+  ・先手用と後手用は別々の計画として、実際の盤の座標で書く（盤を回して流用はしない）。
+  ・計画リストは相手の手を含まない。相手が何を指しても、
+    リストのうち「今指せる最初の手」を優先して指していく。
+  ・相手の駒の配置によって手順を変えたいときは、分岐（PlanBranch）を書く。
+    局面全体を照合するのではなく、条件に書いた数マスの駒だけを見る。
+
+  注意：TypeScriptの outFile ではファイルがアルファベット順に連結されるため、
+  このファイルは Koma.ts や Kyokumen.ts より先に読み込まれる。
+  そのため、static な初期値の中で Koma などの他クラスを参照してはいけない
+  （参照はメソッドの中だけで行う）。 */
+class Joseki {
+  /* USI形式の手を「指し手の骨組み」に変換する。
+      駒の種類や取る駒は局面によるので、ここでは決めない。
+      書式が正しくなければ null を返す。 */
+  static parseUsi(usi) {
+    const toSuji = parseInt(usi.charAt(2));
+    const toDan = usi.charCodeAt(3) - 'a'.charCodeAt(0) + 1;
+    if (Number.isNaN(toSuji) || toSuji < 1 || toSuji > 9 || toDan < 1 || toDan > 9) return null;
+    const to = new Position(toSuji, toDan);
+    // 打つ手（例："P*5e"）
+    if (usi.charAt(1) === '*') {
+      const drop = Joseki.USI_DROP[usi.charAt(0)];
+      if (drop === undefined) return null;
+      return { from: new Position(0, 0), to: to, promote: false, drop: drop };
+    }
+    // 盤上の駒を動かす手（例："7g7f"、"8h2b+"）
+    const fromSuji = parseInt(usi.charAt(0));
+    const fromDan = usi.charCodeAt(1) - 'a'.charCodeAt(0) + 1;
+    if (Number.isNaN(fromSuji) || fromSuji < 1 || fromSuji > 9 || fromDan < 1 || fromDan > 9)
+      return null;
+    const from = new Position(fromSuji, fromDan);
+    return { from: from, to: to, promote: usi.charAt(4) === '+', drop: 0 };
+  }
+  // 指定した手番の駒が、すべて初期配置のままかどうか
+  // （計画は初期配置から組み始める前提なので、途中局面からは使わない）
+  static isOwnSideInitial(k, teban) {
+    // 先手から見た初期配置（筋, 段, 駒種）
+    const initial = [
+      [9, 9, Koma.KYO],
+      [8, 9, Koma.KEI],
+      [7, 9, Koma.GIN],
+      [6, 9, Koma.KIN],
+      [5, 9, Koma.OU],
+      [4, 9, Koma.KIN],
+      [3, 9, Koma.GIN],
+      [2, 9, Koma.KEI],
+      [1, 9, Koma.KYO],
+      [8, 8, Koma.KAK],
+      [2, 8, Koma.HI],
+    ];
+    for (let suji = 1; suji <= 9; suji++) initial.push([suji, 7, Koma.FU]);
+    for (let i = 0; i < initial.length; i++) {
+      const suji = teban === SENTE ? initial[i][0] : 10 - initial[i][0];
+      const dan = teban === SENTE ? initial[i][1] : 10 - initial[i][1];
+      if (k.getKoma(suji, dan) !== (teban | initial[i][2])) return false;
+    }
+    // 持駒があれば、すでに駒の取り合いが起きている
+    const hand = k.hand[teban === SENTE ? 0 : 1];
+    for (let koma = Koma.FU; koma <= Koma.HI; koma++) {
+      if (hand[koma] !== 0) return false;
+    }
+    return true;
+  }
+  // 指定した手番用の戦法から1つをランダムに選ぶ。その手番用の戦法がなければ null
+  // （後手は相手の初手を見て選ぶ形に今後する）
+  static selectPlan(teban) {
+    const side = teban === SENTE ? 'sente' : 'gote';
+    const list = Joseki.PLANS.filter((p) => p.side === side);
+    if (list.length === 0) return null;
+    return list[Math.floor(Math.random() * list.length)];
+  }
+}
+// 戦法の一覧
+Joseki.PLANS = [
+  {
+    id: 'yagura',
+    name: '矢倉',
+    side: 'sente',
+    plan: [
+      '7g7f',
+      {
+        branch: [
+          {
+            if: [{ sq: '3d', piece: 'p' }],
+            moves: [
+              '6g6f',
+              '7i7h',
+              '7h7g', // ７七銀
+            ],
+          },
+          {
+            if: [],
+            moves: [
+              '7i7h',
+              '7h7g',
+              '6g6f', // ６六歩
+            ],
+          },
+        ],
+      },
+      // 合流
+      '4i5h',
+      '5h6g',
+      '9g9f',
+      '6i7h',
+      '2g2f',
+      '8h7i',
+      '5i6i',
+      '5g5f',
+      '7i4f',
+      '6i7i',
+      '2f2e',
+      '3i3h',
+      '3h2g',
+      '2g2f', // ２六銀
+    ],
+  },
+];
+// USI形式の駒の文字（打つ手で使う）から駒種への対応
+Joseki.USI_DROP = {
+  P: 1,
+  L: 2,
+  N: 3,
+  S: 4,
+  G: 5,
+  B: 6,
+  R: 7,
+};
+/* 計画を先頭から順にたどるためのカーソル。
+  計画を「区間」（分岐から次の分岐までの、手が並んだ部分）ごとに取り出す。
+  分岐に来たら、実際の局面の盤を見て枝を選び、その枝の中へ進む。
+  枝の手順が尽きたら、分岐の後ろ（合流先）に戻って続ける。
+
+  取り出した手は、自分の手だけを指していく仮の盤（work）の上で再生して、
+  各手で動かす駒の種類を確定させる（照合のときに「その場所に期待した駒があるか」を
+  確かめるため。これがないと、例えば銀が動いた後のマスに玉が来たとき、
+  銀の手のつもりが玉の手と一致してしまう）。 */
+class PlanCursor {
+  constructor(plan, k, teban) {
+    this.plan = plan;
+    this.teban = teban;
+    // たどっている途中の手順と、その中の次の位置。末尾が今いる手順（枝の中なら枝の手順）
+    this.stack = [];
+    // 分岐の条件に当てはまる枝がなかったか
+    this.noBranchMatched = false;
+    this.work = k.clone();
+    this.stack.push({ items: plan.plan, index: 0 });
+  }
+  /* 次の区間の手を取り出す。計画の終わりに来たら null を返す。
+      実際の局面 k は、区間の先頭に分岐があったときの条件判定に使う。
+      （分岐の直後に分岐がある場合などは、手が0個の区間を返すことがある） */
+  nextSegment(k) {
+    const result = [];
+    while (this.stack.length > 0) {
+      const top = this.stack[this.stack.length - 1];
+      // この手順を最後までたどったら、1つ外側（合流先）に戻る
+      if (top.index >= top.items.length) {
+        this.stack.pop();
+        continue;
+      }
+      const item = top.items[top.index];
+      if (typeof item === 'string') {
+        top.index++;
+        const te = this.replay(item);
+        if (te === null) {
+          // データの誤りで再生できない。ここで計画を終える
+          this.stack = [];
+          break;
+        }
+        result.push(te);
+        continue;
+      }
+      // 分岐：取り出し済みの手があれば、それを指し終えてから判定する
+      if (result.length > 0) return result;
+      top.index++;
+      const chosen = item.branch.find((b) =>
+        b.if.every((c) => PlanCursor.matches(k, c.sq, c.piece))
+      );
+      if (chosen === undefined) {
+        this.noBranchMatched = true;
+        this.stack = [];
+        break;
+      }
+      this.stack.push({ items: chosen.moves, index: 0 });
+    }
+    return result.length > 0 ? result : null;
+  }
+  // 計画の手を仮の盤の上で指してみて、動かす駒の種類などを確定させた手を返す
+  replay(usi) {
+    const p = Joseki.parseUsi(usi);
+    if (p === null) {
+      console.log(`（定跡データの書式エラー：${this.plan.name} の "${usi}"）`);
+      return null;
+    }
+    let koma;
+    if (p.drop !== 0) {
+      koma = this.teban | p.drop;
+    } else {
+      koma = this.work.getKomaData(p.from);
+      if (!Koma.isSelf(this.teban, koma)) {
+        console.log(
+          `（定跡データの再生エラー：${this.plan.name} の "${usi}" の移動元に自分の駒がない）`
+        );
+        return null;
+      }
+    }
+    const te = new Te(koma, p.from, p.to, p.promote, this.work.getKomaData(p.to));
+    this.work.move(te);
+    return te;
+  }
+  // 盤のマス sq（USI形式）に、駒 piece（SFENの文字）がいるか
+  static matches(k, sq, piece) {
+    const suji = parseInt(sq.charAt(0));
+    const dan = sq.charCodeAt(1) - 'a'.charCodeAt(0) + 1;
+    const promoted = piece.charAt(0) === '+';
+    const c = promoted ? piece.charAt(1) : piece.charAt(0);
+    const base = PlanCursor.SFEN_KOMA[c.toUpperCase()];
+    if (base === undefined) return false;
+    const side = c === c.toUpperCase() ? SENTE : GOTE;
+    const koma = side | base | (promoted ? Koma.PROMOTE : 0);
+    return k.getKoma(suji, dan) === koma;
+  }
+}
+// SFENの駒の文字（大文字が先手、小文字が後手、成駒は先頭に'+'）を駒の値に変換する
+PlanCursor.SFEN_KOMA = {
+  P: 1,
+  L: 2,
+  N: 3,
+  S: 4,
+  G: 5,
+  B: 6,
+  R: 7,
+  K: 8,
+};
 /* 駒に関する処理を担う静的クラス
  参考書籍ではKomaとKomaMovesを分けていたが、
  本実装では駒に関するものは全てこのクラスに集約する */
@@ -905,11 +1154,95 @@ class Kyokumen {
     }
     return sum < Kyokumen.KING_GUARD_MAX ? sum : Kyokumen.KING_GUARD_MAX;
   }
+  // kingの位置にいる玉の周り8マス（盤内のみ）のうち、attacker側の駒の利きがあるマスの数を返す。
+  // GenerateMoves.isSquareAttackedで8マスを1つずつ調べるのと同じ結果になるが、
+  // マスごとに周りを調べ直す代わりに、攻める側の駒を起点に「どのマスに利いているか」を印付けして軽くしている。
+  // 飛び駒の位置（sliderSuji等）が集めてあることが前提なので、evaluateの盤面走査の後に呼ぶこと。
+  attackedSquares(king, attacker) {
+    const kSuji = king.suji;
+    const kDan = king.dan;
+    if (kSuji < 1 || kSuji > 9 || kDan < 1 || kDan > 9) return 0;
+    const defenderGyoku = (attacker === SENTE ? GOTE : SENTE) + Koma.OU;
+    // 利きのあるマスの印。玉から見た位置 (段の差+1)*3 + (筋の差+1) 番目のビットを立てる（中央の4番は玉自身）
+    let mark = 0;
+    // (1) 1マスだけ動く利き（桂馬飛びを含む）。
+    // 玉の周り8マスに届きうるのは、玉から筋±2・段±3の範囲にいる駒だけなので、その範囲だけ調べる。
+    const sujiMin = kSuji - 2 < 1 ? 1 : kSuji - 2;
+    const sujiMax = kSuji + 2 > 9 ? 9 : kSuji + 2;
+    const danMin = kDan - 3 < 1 ? 1 : kDan - 3;
+    const danMax = kDan + 3 > 9 ? 9 : kDan + 3;
+    for (let suji = sujiMin; suji <= sujiMax; suji++) {
+      for (let dan = danMin; dan <= danMax; dan++) {
+        const koma = this.ban[suji][dan];
+        if ((koma & attacker) === 0) continue;
+        for (let direct = 0; direct <= 11; direct++) {
+          const toSuji = suji + Koma.diffSuji[direct];
+          const toDan = dan + Koma.diffDan[direct];
+          // 盤外のマスは数えない（玉が盤の端にいる場合）
+          if (toSuji < 1 || toSuji > 9 || toDan < 1 || toDan > 9) continue;
+          const ds = toSuji - kSuji;
+          const dd = toDan - kDan;
+          if (ds < -1 || ds > 1 || dd < -1 || dd > 1 || (ds === 0 && dd === 0)) continue;
+          const bit = 1 << ((dd + 1) * 3 + (ds + 1));
+          if ((mark & bit) !== 0) continue;
+          if (Koma.canMove(koma, direct)) mark |= bit;
+        }
+      }
+    }
+    // (2) 飛び利き。集めておいた飛び駒ごとに、まだ印のない周りのマスと同じ線上にあって間に駒がないかを調べる。
+    // 守る側の玉はさえぎる駒として扱わない（玉の向こう側のマスへの利きも、退路を塞いでいると見なす）。
+    const side = attacker === SENTE ? 0 : 1;
+    const count = Kyokumen.sliderCount[side];
+    for (let i = 0; i < count; i++) {
+      const fromSuji = Kyokumen.sliderSuji[side][i];
+      const fromDan = Kyokumen.sliderDan[side][i];
+      const slider = this.ban[fromSuji][fromDan];
+      for (let dd = -1; dd <= 1; dd++) {
+        for (let ds = -1; ds <= 1; ds++) {
+          if (ds === 0 && dd === 0) continue;
+          const bit = 1 << ((dd + 1) * 3 + (ds + 1));
+          if ((mark & bit) !== 0) continue;
+          const suji = kSuji + ds;
+          const dan = kDan + dd;
+          if (suji < 1 || suji > 9 || dan < 1 || dan > 9) continue;
+          const toSuji = suji - fromSuji;
+          const toDan = dan - fromDan;
+          // 同じ筋・同じ段・同じ斜めのいずれでもなければ届かない
+          if (toSuji === 0 && toDan === 0) continue;
+          if (toSuji !== 0 && toDan !== 0 && toSuji !== toDan && toSuji !== -toDan) continue;
+          const stepSuji = toSuji > 0 ? 1 : toSuji < 0 ? -1 : 0;
+          const stepDan = toDan > 0 ? 1 : toDan < 0 ? -1 : 0;
+          // 飛び駒から見てそのマスへ向かう方向に、その駒が飛べるか（角は縦横に、香は後ろに飛べないなど）
+          if (!Koma.canJump(slider, Kyokumen.DIRECTION_INDEX[(stepDan + 1) * 3 + (stepSuji + 1)]))
+            continue;
+          // 間のマスがすべて空き（または守る側の玉）か
+          let s = fromSuji + stepSuji;
+          let d = fromDan + stepDan;
+          while (s !== suji || d !== dan) {
+            const koma = this.ban[s][d];
+            if (koma !== Koma.EMPTY && koma !== defenderGyoku) break;
+            s += stepSuji;
+            d += stepDan;
+          }
+          if (s === suji && d === dan) mark |= bit;
+        }
+      }
+    }
+    // 立っているビットの数を数える
+    let n = 0;
+    while (mark !== 0) {
+      mark &= mark - 1;
+      n++;
+    }
+    return n;
+  }
   // 局面評価関数。駒の価値の総和に、飛・角・竜・馬の利きの加点と、
-  // 玉の守りの加点を加えたもの。
+  // 玉の守りの加点、相手玉の周りへの利きの加点を加えたもの。
   // 評価方法を発展させる際はここに各基準を追記していく
   evaluate() {
     let eva = 0;
+    Kyokumen.sliderCount[0] = 0;
+    Kyokumen.sliderCount[1] = 0;
     // 盤上の駒の価値を全て加算
     for (let suji = 1; suji <= 9; suji++) {
       for (let dan = 1; dan <= 9; dan++) {
@@ -931,6 +1264,20 @@ class Kyokumen {
         eva += Kyokumen.komaValue[koma] * coefficient;
         // 飛・角・竜・馬は、飛び利きの空きマス数に応じて加点（後手は減点）
         const komashu = koma & 0x0f;
+        // 飛び駒の位置を控えておく（相手玉の周りへの利きの評価で使う）
+        if (
+          komashu === Koma.KYO ||
+          komashu === Koma.KAK ||
+          komashu === Koma.HI ||
+          komashu === Koma.UMA ||
+          komashu === Koma.RYU
+        ) {
+          const side = (koma & SENTE) !== 0 ? 0 : 1;
+          const n = Kyokumen.sliderCount[side];
+          Kyokumen.sliderSuji[side][n] = suji;
+          Kyokumen.sliderDan[side][n] = dan;
+          Kyokumen.sliderCount[side] = n + 1;
+        }
         if (komashu === Koma.HI || komashu === Koma.RYU) {
           const sign = (koma & SENTE) !== 0 ? 1 : -1;
           eva +=
@@ -959,6 +1306,10 @@ class Kyokumen {
     eva +=
       Kyokumen.KING_GUARD_UNIT *
       (this.guardPoints(this.kingS, SENTE) - this.guardPoints(this.kingG, GOTE));
+    // 相手玉の周りへの利き。先手が後手玉の周りに利かせていれば加点、後手が先手玉の周りに利かせていれば減点
+    eva +=
+      Kyokumen.KING_ATTACK_UNIT *
+      (this.attackedSquares(this.kingG, SENTE) - this.attackedSquares(this.kingS, GOTE));
     return eva;
   }
 }
@@ -976,7 +1327,7 @@ Kyokumen.csaKomaTbl = [
   'OU',
   'TO',
   'NY',
-  'NK ',
+  'NK',
   'NG',
   '',
   'UM',
@@ -1105,6 +1456,24 @@ Kyokumen.GUARD_POINTS = [
 Kyokumen.KING_GUARD_MAX = 14;
 // 守りの点数1単位あたりの評価値
 Kyokumen.KING_GUARD_UNIT = 3;
+// 相手玉の周りのマスへの利きの評価。利きのあるマス1つあたりの評価値。
+// 玉の退路を塞いでいることを評価するので、同じマスに複数の利きがあっても1マスとして数える。
+Kyokumen.KING_ATTACK_UNIT = 10;
+// 評価関数の盤面走査のついでに集める、飛び駒（香・角・飛・馬・竜）の位置。
+// 添字0が先手、1が後手。成香は飛び駒ではないので含めない。
+// 片側の飛び駒は最大で香4＋角系2＋飛系2の8枚。評価のたびに配列を作らないよう使い回す。
+Kyokumen.sliderSuji = [new Array(8).fill(0), new Array(8).fill(0)];
+Kyokumen.sliderDan = [new Array(8).fill(0), new Array(8).fill(0)];
+Kyokumen.sliderCount = [0, 0];
+// 筋・段の増分（それぞれ-1, 0, 1）から、Koma.diffSuji / diffDan の方向番号（0～7）を引く表。
+// 添字は (段の増分+1)*3 + (筋の増分+1)。増分が両方0の場所は使わない。
+Kyokumen.DIRECTION_INDEX = (() => {
+  const table = new Array(9).fill(-1);
+  for (let direct = 0; direct <= 7; direct++) {
+    table[(Koma.diffDan[direct] + 1) * 3 + (Koma.diffSuji[direct] + 1)] = direct;
+  }
+  return table;
+})();
 // 起動時に走るMainクラス。静的。
 class Main {
   /* 千日手の判定。履歴の末尾を現在の局面として判定する。
@@ -1143,28 +1512,55 @@ class Main {
     if (goteChecking && !senteChecking) return Main.SENNICHITE_GOTE_LOSE;
     return Main.SENNICHITE_DRAW;
   }
-  // 起動時に呼び出されるメイン関数
-  // 引数としてPlyer情報を受け取る
-  static main(sente, gote) {
-    // プレイヤー情報の処理。senteだけ受け取りgoteが省略された場合は
-    // goteはAIとする。両方とも省略されている場合は
-    // sente：Human、gote：AIとする。
-    if (!sente && !gote) {
-      this.player[0] = new Human();
-      this.player[1] = new Sikou();
-    } else if (sente && !gote) {
-      this.player[0] = sente.toUpperCase() === 'HUMAN' ? new Human() : new Sikou();
-      this.player[1] = new Sikou();
-    } else {
-      this.player[0] = sente?.toUpperCase() === 'HUMAN' ? new Human() : new Sikou();
-      this.player[1] = gote?.toUpperCase() === 'HUMAN' ? new Human() : new Sikou();
+  /* 起動時オプション（コマンドラインの引数）を解析する。
+      「--」で始まるものはオプション、それ以外は棋譜ファイル名として扱う。
+      誤りがあれば説明を表示して null を返す。 */
+  static parseArgs(args) {
+    const result = { sente: 'human', gote: 'ai', kifu: null };
+    for (let i = 0; i < args.length; i++) {
+      const arg = args[i];
+      if (arg === '--help') {
+        console.log(Main.USAGE);
+        return null;
+      }
+      if (arg.startsWith('--')) {
+        const eq = arg.indexOf('=');
+        const name = eq < 0 ? arg : arg.substring(0, eq);
+        const value = eq < 0 ? '' : arg.substring(eq + 1).toLowerCase();
+        if ((name === '--sente' || name === '--gote') && (value === 'ai' || value === 'human')) {
+          if (name === '--sente') result.sente = value;
+          else result.gote = value;
+          continue;
+        }
+        console.log(`オプションが正しくありません: ${arg}\n`);
+        console.log(Main.USAGE);
+        return null;
+      }
+      if (result.kifu !== null) {
+        console.log(`棋譜ファイル名は1つだけ指定できます: ${arg}\n`);
+        console.log(Main.USAGE);
+        return null;
+      }
+      result.kifu = arg;
     }
+    return result;
+  }
+  // 起動時に呼び出されるメイン関数
+  // 先手・後手のプレイヤー（'ai' か 'human'）と棋譜ファイル名は、起動時オプションで指定する。
+  // （引数 sente, gote を渡した場合は、起動時オプションより優先する。ライブラリとして呼ぶ場合用）
+  static main(sente, gote) {
+    const options = Main.parseArgs(process.argv.slice(2));
+    if (options === null) return;
+    const senteName = (sente ?? options.sente).toLowerCase();
+    const goteName = (gote ?? options.gote).toLowerCase();
+    this.player[0] = senteName === 'human' ? new Human() : new Sikou();
+    this.player[1] = goteName === 'human' ? new Human() : new Sikou();
     const k = new Kyokumen();
-    if (!process.argv[2]) {
+    if (options.kifu === null) {
       k.teban = SENTE;
       k.ban = this.shokiBanmen;
     } else {
-      const filename = process.argv[2];
+      const filename = options.kifu;
       let kifu;
       const kifuStr = fs.readFileSync('../kifu/' + filename, 'utf-8');
       kifu = kifuStr.split('\n');
@@ -1263,6 +1659,18 @@ Main.SENNICHITE_NONE = 0; // 千日手ではない
 Main.SENNICHITE_DRAW = 1; // 通常の千日手（引き分け）
 Main.SENNICHITE_SENTE_LOSE = 2; // 先手の連続王手の千日手（先手の反則負け）
 Main.SENNICHITE_GOTE_LOSE = 3; // 後手の連続王手の千日手（後手の反則負け）
+// 起動時オプションの説明
+Main.USAGE = [
+  '使い方: node TSshogi.js [オプション] [棋譜ファイル名]',
+  '',
+  '  --sente=ai|human   先手をAIにするか人間にするか（省略時は human）',
+  '  --gote=ai|human    後手をAIにするか人間にするか（省略時は ai）',
+  '  --help             この説明を表示して終了',
+  '',
+  '  棋譜ファイル名     ../kifu/ にあるCSA形式の棋譜を読み込み、その局面から始める',
+  '',
+  '  例）node TSshogi.js --sente=ai --gote=human',
+].join('\n');
 /* 入力ルール
   1）盤上の駒を動かす場合、移動元の位置を二桁の数字で
   続けて移動先の位置を二桁の数字で、合わせて四桁の数字で入力する。
@@ -1361,6 +1769,23 @@ class Human {
 class Sikou {
   // 一部の項目だけを指定してもよい。省略した項目はDEFAULT_CONFIGの値となる。
   constructor(config = {}) {
+    // ---- 定跡（計画リスト）の状態 ----
+    // 計画の準備をしたか（最初のgetNextTeで一度だけ行う）
+    this.josekiInitialized = false;
+    // 計画を使っている最中か
+    this.josekiActive = false;
+    // 選んだ戦法
+    this.josekiPlan = null;
+    // 計画を先頭からたどるカーソル
+    this.planCursor = null;
+    // 今の区間（分岐から次の分岐まで）の手
+    this.planMoves = [];
+    // 今の区間の各手を指し終えたか
+    this.planDone = [];
+    // マージン判定で計画手を却下した回数
+    this.planRejects = 0;
+    // このプレイヤーが指した手の数
+    this.ownMoves = 0;
     this.config = { ...Sikou.DEFAULT_CONFIG, ...config };
     this.tt = this.config.ttBits > 0 ? new TranspositionTable(this.config.ttBits) : null;
   }
@@ -1399,9 +1824,132 @@ class Sikou {
     }
     let te = new Te(0, new Position(0, 0), new Position(0, 0), false, Koma.EMPTY);
     const eva = this.negaMax(te, k, -Sikou.INFINITE, Sikou.INFINITE, 0, this.config.depth);
+    // 定跡（計画リスト）の手が使えるなら、そちらを優先する
+    const planTe = this.choosePlanTe(k, te, eva);
+    if (planTe !== null) te = planTe;
+    this.markPlanDone(te);
+    this.ownMoves++;
     const end = Date.now();
     console.log(`（探索時間：${end - start} ms　評価値：${Math.floor(eva)}）`);
     return te;
+  }
+  // ---- 定跡（計画リスト） ----
+  // 最初の手番で一度だけ呼ばれ、戦法を選んで計画リストを準備する。
+  // 自分の駒が初期配置のままの場合（＝対局の最初から指している場合）だけ計画を使う。
+  initJoseki(k) {
+    this.josekiInitialized = true;
+    if (this.config.josekiMaxTe <= 0) return;
+    if (!Joseki.isOwnSideInitial(k, k.teban)) return;
+    const plan = Joseki.selectPlan(k.teban);
+    if (plan === null) return;
+    this.josekiPlan = plan;
+    this.planCursor = new PlanCursor(plan, k, k.teban);
+    this.josekiActive = true;
+    console.log(`（定跡：${plan.name}を選択）`);
+  }
+  // 計画をやめる（理由を表示する）
+  stopJoseki(reason) {
+    this.josekiActive = false;
+    const name = this.josekiPlan !== null ? this.josekiPlan.name : '';
+    console.log(`（定跡：${name}の計画を終了　理由：${reason}）`);
+  }
+  // 指した手が計画リストの手と同じなら、その手を指し終えたことにする
+  // （探索で選んだ手が、たまたま計画の手と同じだった場合も含む）
+  markPlanDone(te) {
+    for (let i = 0; i < this.planMoves.length; i++) {
+      if (!this.planDone[i] && this.planMoves[i].equals(te)) {
+        this.planDone[i] = true;
+        return;
+      }
+    }
+  }
+  /* 計画リストから指す手を選ぶ。使わない場合は null を返す。
+      bestTe, bestEva は通常探索の結果（最善手とその評価値）。
+      ・計画リストのうち、まだ指していない手で、今指せる最初の手を候補とする
+      ・候補が最善手と同じならそのまま採用
+      ・違う場合は、候補を指した後の局面を「最善評価−マージン」を境目に絞った窓で探索し、
+        それ以上の評価があれば採用、なければ却下（却下が続いたら計画をやめる）
+      ・次の場合は計画をやめる：手数の上限を超えた、王手をかけられている、
+        駒の取り合いが起きた（どちらかに持駒がある）、計画を全部指し終えた、
+        分岐の条件に当てはまる枝がない */
+  choosePlanTe(k, bestTe, bestEva) {
+    if (!this.josekiInitialized) this.initJoseki(k);
+    if (!this.josekiActive) return null;
+    // 対局開始からの手数（これから指す手が何手目か）。計画は初期配置から始めているので、
+    // 自分の指した手の数から求められる
+    const teNum = this.ownMoves * 2 + (k.teban === SENTE ? 1 : 2);
+    if (teNum > this.config.josekiMaxTe) {
+      this.stopJoseki('手数の上限');
+      return null;
+    }
+    if (GenerateMoves.isGyokuAttacked(k, k.teban)) {
+      this.stopJoseki('王手をかけられた');
+      return null;
+    }
+    for (let side = 0; side < 2; side++) {
+      for (let koma = Koma.FU; koma <= Koma.HI; koma++) {
+        if (k.hand[side][koma] !== 0) {
+          this.stopJoseki('駒の取り合いが起きた');
+          return null;
+        }
+      }
+    }
+    // 今の区間の手をすべて指し終えていたら、次の区間に進む
+    // （区間の先頭が分岐なら、ここで今の盤を見て枝を選ぶ）
+    while (this.planDone.every((d) => d)) {
+      const segment = this.planCursor.nextSegment(k);
+      if (segment === null) {
+        this.stopJoseki(
+          this.planCursor.noBranchMatched
+            ? '分岐の条件に当てはまる枝がない'
+            : '計画を全部指し終えた'
+        );
+        return null;
+      }
+      this.planMoves = segment;
+      this.planDone = new Array(segment.length).fill(false);
+    }
+    // 今の区間でまだ指していない手のうち、今指せる最初の手を探す
+    const legalTe = GenerateMoves.generateLegalMoves(k);
+    let candidate = null;
+    for (let i = 0; i < this.planMoves.length && candidate === null; i++) {
+      if (this.planDone[i]) continue;
+      for (let j = 0; j < legalTe.length; j++) {
+        if (this.planMoves[i].equals(legalTe[j])) {
+          // 取る駒などは実際の局面のものを使うため、合法手のほうを候補にする
+          candidate = legalTe[j];
+          break;
+        }
+      }
+    }
+    // 残っている手がどれも今は指せない（次の手番で指せるようになるかもしれない）
+    if (candidate === null) return null;
+    // 最善手と同じなら、確認するまでもなく採用
+    if (candidate.equals(bestTe)) {
+      console.log(`（定跡：${this.josekiPlan.name}の計画手）`);
+      return candidate;
+    }
+    // 候補を指した後の局面を、境目（最善評価−マージン）に絞った窓で探索する。
+    // 相手側から見ると「−境目 以下になるか」を調べることになる
+    const threshold = bestEva - Sikou.JOSEKI_MARGIN;
+    k.move(candidate);
+    k.teban = k.teban === SENTE ? GOTE : SENTE;
+    const dummy = new Te(0, new Position(0, 0), new Position(0, 0), false, Koma.EMPTY);
+    const score = -this.negaMax(dummy, k, -threshold, -threshold + 1, 1, this.config.depth);
+    k.back(candidate);
+    k.teban = k.teban === SENTE ? GOTE : SENTE;
+    if (score >= threshold) {
+      console.log(
+        `（定跡：${this.josekiPlan.name}の計画手　最善手の評価値との差は${Sikou.JOSEKI_MARGIN}以内）`
+      );
+      return candidate;
+    }
+    this.planRejects++;
+    console.log(
+      `（定跡：計画手 ${candidate.toString().trim()} は評価が低いため見送り（${this.planRejects}回目））`
+    );
+    if (this.planRejects >= Sikou.JOSEKI_REJECT_MAX) this.stopJoseki('計画手の見送りが続いた');
+    return null;
   }
   // 入れ物となるteを受け取り、評価が最大となるTeを格納する
   // また、その評価値をreturnする
@@ -1589,10 +2137,14 @@ Sikou.MATE_BOUND = Sikou.INFINITE - 100;
 // 省略された項目に使われる既定値
 Sikou.DEFAULT_CONFIG = {
   depth: 4,
-  josekiMaxTe: 0,
+  josekiMaxTe: 40,
   tsumeDepth: 7,
   ttBits: 20,
 };
+// 計画手を採用する条件の余裕（通常探索の最善評価から、これだけ低くても採用する）。歩1枚分
+Sikou.JOSEKI_MARGIN = 100;
+// 計画手がマージン判定でこの回数却下されたら、計画をやめる
+Sikou.JOSEKI_REJECT_MAX = 3;
 class Position {
   constructor(suji = 0, dan = 0) {
     this.suji = suji;
