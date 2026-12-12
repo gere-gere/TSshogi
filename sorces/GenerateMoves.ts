@@ -142,14 +142,15 @@ class GenerateMoves {
     } else {
       if (gyokuPosition.suji !== te.to.suji || gyokuPosition.dan !== te.to.dan + 1) return false;
     }
-    // 玉頭歩だった。一手すすめて合法手があるかチェック
+    // 玉頭歩だった。一手すすめて、相手に逃れる手が1つでもあるかチェック
+    // （玉頭歩は王手になっているので、王手を受けている局面専用の hasLegalEvasion が使える）
     k.move(te);
     k.teban = tebanEnemy;
-    const list: Te[] = this.generateLegalMoves(k);
+    const canEscape: boolean = this.hasLegalEvasion(k);
     // リターン前に忘れずに局面を戻す
     k.back(te);
     k.teban = teban;
-    return list.length === 0 ? true : false;
+    return !canEscape;
   }
 
   // 盤上の手番側の駒を動かす手を生成し、listに追加する
@@ -238,6 +239,99 @@ class GenerateMoves {
 
     // 以上で生成した手のリストから自殺手や王手放置を除外する
     return this.removeSelfMate(k, list)
+  }
+
+  /* 【王手がかかっている局面専用】手番側に、王手を逃れる合法手が1つでもあるかを返す。
+    全ての合法手を生成する generateLegalMoves と違い、合法な手が1つ見つかった時点で打ち切る。
+    詰みの判定（詰探索の最後の手、打ち歩詰めの判定）に使う。
+    調べる順番は、逃れる手が見つかりやすい順に
+      1. 玉を動かす手
+      2. 盤上の他の駒を動かす手（王手をかけている駒を取る手、合駒を動かす手）
+      3. 持ち駒を打つ手（合駒）
+    王手を受けている局面で駒を打って逃れられるのは、合駒になるマス
+    （玉から8方向に延びる空きマス）だけなので、3はそのマスにだけ打つ。
+    そのため、王手がかかっていない局面で呼ぶと正しい結果にならないことに注意。 */
+  static hasLegalEvasion(k: Kyokumen): boolean {
+    const teban: number = k.teban;
+    const work: Te[] = GenerateMoves.evasionWork;
+
+    // 1. 玉を動かす手
+    const king: Position = k.searchGyoku(teban);
+    const gs: number = king.suji;
+    const gd: number = king.dan;
+    if (gs >= 1 && gs <= 9 && gd >= 1 && gd <= 9) {
+      work.length = 0;
+      this.generateOneKomaMoves(work, k, k.ban[gs][gd], new Position(gs, gd));
+      for (let i: number = 0; i < work.length; i++) {
+        if (this.isLegalMove(k, work[i], teban)) return true;
+      }
+    }
+
+    // 2. 盤上の他の駒を動かす手
+    for (let suji: number = 1; suji <= 9; suji++) {
+      const column: number[] = k.ban[suji];
+      for (let dan: number = 1; dan <= 9; dan++) {
+        const koma: number = column[dan];
+        if (!Koma.isSelf(teban, koma) || Koma.getKomashu(koma) === Koma.OU) continue;
+        work.length = 0;
+        const from: Position = new Position(suji, dan);
+        this.generateOneKomaMoves(work, k, koma, from);
+        this.generateOneKomaJumps(work, k, koma, from);
+        for (let i: number = 0; i < work.length; i++) {
+          if (this.isLegalMove(k, work[i], teban)) return true;
+        }
+      }
+    }
+
+    // 3. 持ち駒を打つ手（合駒）。玉から8方向に延びる空きマスにだけ打つ
+    if (gs < 1 || gs > 9 || gd < 1 || gd > 9) return false;
+    const hand: number[] = teban === SENTE ? k.hand[0] : k.hand[1];
+    let hasHand: boolean = false;
+    for (let komashu: number = Koma.FU; komashu <= Koma.HI; komashu++) {
+      if (hand[komashu] > 0) hasHand = true;
+    }
+    if (!hasHand) return false;
+    const dropFrom: Position = new Position(0, 0);
+    for (let direct: number = 0; direct <= 7; direct++) {
+      const dSuji: number = Koma.diffSuji[direct];
+      const dDan: number = Koma.diffDan[direct];
+      let suji: number = gs + dSuji;
+      let dan: number = gd + dDan;
+      while (suji >= 1 && suji <= 9 && dan >= 1 && dan <= 9 && k.ban[suji][dan] === Koma.EMPTY) {
+        for (let komashu: number = Koma.FU; komashu <= Koma.HI; komashu++) {
+          if (hand[komashu] === 0) continue;
+          // 行き所のない駒、二歩は打てない（generateLegalMovesと同じ条件）
+          if (komashu === Koma.FU || komashu === Koma.KYO) {
+            if (teban === SENTE && dan === 1) continue;
+            if (teban === GOTE && dan === 9) continue;
+          }
+          if (komashu === Koma.KEI) {
+            if (teban === SENTE && dan <= 2) continue;
+            if (teban === GOTE && dan >= 8) continue;
+          }
+          if (komashu === Koma.FU && this.isNifu(k, suji)) continue;
+          const te: Te = new Te(teban | komashu, dropFrom, new Position(suji, dan), false, Koma.EMPTY);
+          if (komashu === Koma.FU && this.isUtifudume(k, te)) continue;
+          if (this.isLegalMove(k, te, teban)) return true;
+        }
+        suji += dSuji;
+        dan += dDan;
+      }
+    }
+    return false;
+  }
+
+  // hasLegalEvasionの作業用。呼び出しのたびに配列を作らないよう使い回す。
+  // （打ち歩詰めの判定から hasLegalEvasion が入れ子で呼ばれることがあるが、
+  //   それは3（打つ手）の段階で、この配列はもう使っていないので問題ない）
+  private static readonly evasionWork: Te[] = [];
+
+  // 手を指した後に、teban側の玉に王手がかかっていない（自殺手・王手放置でない）かを返す
+  private static isLegalMove(k: Kyokumen, te: Te, teban: number): boolean {
+    k.move(te);
+    const attacked: boolean = this.isGyokuAttacked(k, teban);
+    k.back(te);
+    return !attacked;
   }
 
   // 【検証用】王手生成の旧実装（素朴な実装）。探索では使わない。

@@ -83,12 +83,14 @@ class Tsume {
     }
     this.nodes++;
 
+    // 手数を使い切っている（攻め方の最後の王手の直後）なら、詰んでいるかどうかだけを判定する。
+    // 応手を全て生成する必要はなく、逃れる手が1つでも見つかれば詰みではない
+    if (depth <= 0) return !GenerateMoves.hasLegalEvasion(k);
+
     // 王手がかかっているので、合法手は王手回避の手だけになる
     const legalTe: Te[] = GenerateMoves.generateLegalMoves(k);
     // 応手がなければ詰み
     if (legalTe.length === 0) return true;
-    // 手数を使い切っていれば、詰んでいないので失敗
-    if (depth <= 0) return false;
 
     for (let i: number = 0; i < legalTe.length; i++) {
       const te: Te = legalTe[i];
