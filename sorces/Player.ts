@@ -121,7 +121,7 @@ class Sikou implements Player {
   static readonly MATE_BOUND = Sikou.INFINITE - 100;
   // 省略された項目に使われる既定値
   static readonly DEFAULT_CONFIG: SikouConfig = {
-    depth: 4,
+    depth: 5,
     josekiMaxTe: 40,
     tsumeDepth: 7,
     ttBits: 20
