@@ -148,14 +148,15 @@ class GenerateMoves {
     } else {
       if (gyokuPosition.suji !== te.to.suji || gyokuPosition.dan !== te.to.dan + 1) return false;
     }
-    // 玉頭歩だった。一手すすめて合法手があるかチェック
+    // 玉頭歩だった。一手すすめて、相手に逃れる手が1つでもあるかチェック
+    // （玉頭歩は王手になっているので、王手を受けている局面専用の hasLegalEvasion が使える）
     k.move(te);
     k.teban = tebanEnemy;
-    const list = this.generateLegalMoves(k);
+    const canEscape = this.hasLegalEvasion(k);
     // リターン前に忘れずに局面を戻す
     k.back(te);
     k.teban = teban;
-    return list.length === 0 ? true : false;
+    return !canEscape;
   }
   // 盤上の手番側の駒を動かす手を生成し、listに追加する
   // capturesOnlyがtrueの場合は、駒を取る手だけを生成する
@@ -233,11 +234,95 @@ class GenerateMoves {
     // 以上で生成した手のリストから自殺手や王手放置を除外する
     return this.removeSelfMate(k, list);
   }
-  // 手番側が指せる合法手のうち、相手玉に王手をかける手だけを生成する。
-  // 詰探索の攻め方の手として使う。
-  // 現状は「全合法手を生成してから、指した後に相手玉へ利きがあるかで絞る」素朴な実装。
+  /* 【王手がかかっている局面専用】手番側に、王手を逃れる合法手が1つでもあるかを返す。
+      全ての合法手を生成する generateLegalMoves と違い、合法な手が1つ見つかった時点で打ち切る。
+      詰みの判定（詰探索の最後の手、打ち歩詰めの判定）に使う。
+      調べる順番は、逃れる手が見つかりやすい順に
+        1. 玉を動かす手
+        2. 盤上の他の駒を動かす手（王手をかけている駒を取る手、合駒を動かす手）
+        3. 持ち駒を打つ手（合駒）
+      王手を受けている局面で駒を打って逃れられるのは、合駒になるマス
+      （玉から8方向に延びる空きマス）だけなので、3はそのマスにだけ打つ。
+      そのため、王手がかかっていない局面で呼ぶと正しい結果にならないことに注意。 */
+  static hasLegalEvasion(k) {
+    const teban = k.teban;
+    const work = GenerateMoves.evasionWork;
+    // 1. 玉を動かす手
+    const king = k.searchGyoku(teban);
+    const gs = king.suji;
+    const gd = king.dan;
+    if (gs >= 1 && gs <= 9 && gd >= 1 && gd <= 9) {
+      work.length = 0;
+      this.generateOneKomaMoves(work, k, k.ban[gs][gd], new Position(gs, gd));
+      for (let i = 0; i < work.length; i++) {
+        if (this.isLegalMove(k, work[i], teban)) return true;
+      }
+    }
+    // 2. 盤上の他の駒を動かす手
+    for (let suji = 1; suji <= 9; suji++) {
+      const column = k.ban[suji];
+      for (let dan = 1; dan <= 9; dan++) {
+        const koma = column[dan];
+        if (!Koma.isSelf(teban, koma) || Koma.getKomashu(koma) === Koma.OU) continue;
+        work.length = 0;
+        const from = new Position(suji, dan);
+        this.generateOneKomaMoves(work, k, koma, from);
+        this.generateOneKomaJumps(work, k, koma, from);
+        for (let i = 0; i < work.length; i++) {
+          if (this.isLegalMove(k, work[i], teban)) return true;
+        }
+      }
+    }
+    // 3. 持ち駒を打つ手（合駒）。玉から8方向に延びる空きマスにだけ打つ
+    if (gs < 1 || gs > 9 || gd < 1 || gd > 9) return false;
+    const hand = teban === SENTE ? k.hand[0] : k.hand[1];
+    let hasHand = false;
+    for (let komashu = Koma.FU; komashu <= Koma.HI; komashu++) {
+      if (hand[komashu] > 0) hasHand = true;
+    }
+    if (!hasHand) return false;
+    const dropFrom = new Position(0, 0);
+    for (let direct = 0; direct <= 7; direct++) {
+      const dSuji = Koma.diffSuji[direct];
+      const dDan = Koma.diffDan[direct];
+      let suji = gs + dSuji;
+      let dan = gd + dDan;
+      while (suji >= 1 && suji <= 9 && dan >= 1 && dan <= 9 && k.ban[suji][dan] === Koma.EMPTY) {
+        for (let komashu = Koma.FU; komashu <= Koma.HI; komashu++) {
+          if (hand[komashu] === 0) continue;
+          // 行き所のない駒、二歩は打てない（generateLegalMovesと同じ条件）
+          if (komashu === Koma.FU || komashu === Koma.KYO) {
+            if (teban === SENTE && dan === 1) continue;
+            if (teban === GOTE && dan === 9) continue;
+          }
+          if (komashu === Koma.KEI) {
+            if (teban === SENTE && dan <= 2) continue;
+            if (teban === GOTE && dan >= 8) continue;
+          }
+          if (komashu === Koma.FU && this.isNifu(k, suji)) continue;
+          const te = new Te(teban | komashu, dropFrom, new Position(suji, dan), false, Koma.EMPTY);
+          if (komashu === Koma.FU && this.isUtifudume(k, te)) continue;
+          if (this.isLegalMove(k, te, teban)) return true;
+        }
+        suji += dSuji;
+        dan += dDan;
+      }
+    }
+    return false;
+  }
+  // 手を指した後に、teban側の玉に王手がかかっていない（自殺手・王手放置でない）かを返す
+  static isLegalMove(k, te, teban) {
+    k.move(te);
+    const attacked = this.isGyokuAttacked(k, teban);
+    k.back(te);
+    return !attacked;
+  }
+  // 【検証用】王手生成の旧実装（素朴な実装）。探索では使わない。
+  // 「全合法手を生成してから、指した後に相手玉へ利きがあるかで絞る」ため遅いが、
+  // 確実に正しい結果を返すので、高速化した generateCheckMoves の結果と突き合わせて、
+  // 王手の漏れや余分な手がないかを確かめるために残している。
   // （打ち歩詰めは合法手の生成時点で除外されているので、ここでは考慮不要）
-  static generateCheckMoves(k) {
+  static generateCheckMovesNaive(k) {
     const legalTe = this.generateLegalMoves(k);
     const enemy = k.teban === SENTE ? GOTE : SENTE;
     const list = [];
@@ -249,6 +334,230 @@ class GenerateMoves {
       if (check) list.push(te);
     }
     return list;
+  }
+  /* 手番側が指せる合法手のうち、相手玉に王手をかける手だけを生成する。
+      詰探索の攻め方の手や、探索の葉での1手詰めチェックで使う。
+      全合法手を作ってから絞るのではなく、相手玉の位置から逆算して
+      「王手になりうる手」だけを候補にし、局面を書き換える重い確認（自殺手のチェック）は
+      その候補にだけ行う。
+        1. 持ち駒を打つ王手：王手になるマスにだけ打つ
+        2. 盤上の駒を動かす王手（直接王手）：動かした後の駒が移動先から相手玉に利くかを、
+           位置関係だけで判定する（局面は書き換えない）。1マスずつ動く駒は、相手玉から
+           遠ければ移動先を作る前に飛ばす
+        3. 開き王手：相手玉と自分の飛び駒の間にいる自分の駒（ブロッカー）を、その線から外す手
+      結果は generateCheckMovesNaive（検証用の旧実装）と同じ手の集合になる。 */
+  static generateCheckMoves(k) {
+    const teban = k.teban;
+    const enemy = teban === SENTE ? GOTE : SENTE;
+    const king = k.searchGyoku(enemy);
+    const gs = king.suji;
+    const gd = king.dan;
+    // 相手玉が盤上にいなければ王手はない
+    if (gs < 1 || gs > 9 || gd < 1 || gd > 9) return [];
+    const list = [];
+    // 3. 開き王手のブロッカーを探す。
+    // blockerDir[筋 * 10 + 段] に、相手玉から見たブロッカーの向き（0～7）を入れる。ブロッカーでなければ -1。
+    const blockerDir = GenerateMoves.blockerDirWork;
+    blockerDir.fill(-1);
+    for (let direct = 0; direct <= 7; direct++) {
+      const dSuji = Koma.diffSuji[direct];
+      const dDan = Koma.diffDan[direct];
+      // 相手玉から、その向きの飛び利きが来る側へたどる（isSquareAttackedと同じ向き）
+      let suji = gs - dSuji;
+      let dan = gd - dDan;
+      let firstSuji = 0;
+      let firstDan = 0;
+      while (suji >= 1 && suji <= 9 && dan >= 1 && dan <= 9) {
+        const koma = k.ban[suji][dan];
+        if (koma !== Koma.EMPTY) {
+          if (firstSuji === 0) {
+            // 最初に当たった駒。自分の駒でなければこの向きに開き王手はない
+            if (!Koma.isSelf(teban, koma)) break;
+            firstSuji = suji;
+            firstDan = dan;
+          } else {
+            // 2番目に当たった駒が、この向きに飛べる自分の駒なら、最初の駒はブロッカー
+            if (Koma.isSelf(teban, koma) && Koma.canJump(koma, direct)) {
+              blockerDir[firstSuji * 10 + firstDan] = direct;
+            }
+            break;
+          }
+        }
+        suji -= dSuji;
+        dan -= dDan;
+      }
+    }
+    // 2・3. 盤上の駒を動かす王手
+    const work = GenerateMoves.checkMoveWork;
+    for (let suji = 1; suji <= 9; suji++) {
+      const column = k.ban[suji];
+      for (let dan = 1; dan <= 9; dan++) {
+        const koma = column[dan];
+        if (!Koma.isSelf(teban, koma)) continue;
+        const komashu = Koma.getKomashu(koma);
+        const bDir = blockerDir[suji * 10 + dan];
+        if (bDir < 0) {
+          // ブロッカーでない駒は直接王手だけを見る。
+          // 玉は直接王手をかけられない（相手玉に近づく手は自殺手）
+          if (komashu === Koma.OU) continue;
+          // 1マスずつ動く駒は、相手玉から遠ければどう動いても直接王手にならないので飛ばす
+          if (!GenerateMoves.isSlider(komashu)) {
+            const ds = suji - gs;
+            const dd = dan - gd;
+            if (ds < -2 || ds > 2) continue;
+            if (komashu === Koma.KEI) {
+              // 桂は2段跳んで、玉から2段先の王手の位置に届くため段±4
+              if (dd < -4 || dd > 4) continue;
+            } else {
+              if (dd < -2 || dd > 2) continue;
+            }
+          }
+        }
+        work.length = 0;
+        const from = new Position(suji, dan);
+        this.generateOneKomaMoves(work, k, koma, from);
+        this.generateOneKomaJumps(work, k, koma, from);
+        for (let i = 0; i < work.length; i++) {
+          const te = work[i];
+          const toSuji = te.to.suji;
+          const toDan = te.to.dan;
+          // 開き王手：ブロッカーが、相手玉からの線の上から外れる
+          if (bDir >= 0 && !GenerateMoves.isOnRay(gs, gd, bDir, toSuji, toDan)) {
+            list.push(te);
+            continue;
+          }
+          // 直接王手：動かした後の駒（成る手なら成った駒）が、移動先から相手玉に利く
+          if (komashu === Koma.OU) continue;
+          const moved = te.promote ? koma | Koma.PROMOTE : koma;
+          if (this.givesDirectCheck(k, moved, suji, dan, toSuji, toDan, gs, gd)) {
+            list.push(te);
+          }
+        }
+      }
+    }
+    // 1. 持ち駒を打つ王手
+    const hand = teban === SENTE ? k.hand[0] : k.hand[1];
+    // 駒を打つ手の移動元。全ての打つ手で共有する（書き換えは行わない）
+    const dropFrom = new Position(0, 0);
+    for (let komashu = Koma.FU; komashu <= Koma.HI; komashu++) {
+      if (hand[komashu] === 0) continue;
+      const koma = teban | komashu;
+      if (GenerateMoves.isSlider(komashu)) {
+        // 香・角・飛：相手玉から飛び利きが来る側へ、空きマスが続く間すべて王手になる（玉の隣も含む）
+        for (let direct = 0; direct <= 7; direct++) {
+          if (!Koma.canJump(koma, direct)) continue;
+          const dSuji = Koma.diffSuji[direct];
+          const dDan = Koma.diffDan[direct];
+          let suji = gs - dSuji;
+          let dan = gd - dDan;
+          while (
+            suji >= 1 &&
+            suji <= 9 &&
+            dan >= 1 &&
+            dan <= 9 &&
+            k.ban[suji][dan] === Koma.EMPTY
+          ) {
+            this.addCheckDrop(k, list, koma, dropFrom, suji, dan);
+            suji -= dSuji;
+            dan -= dDan;
+          }
+        }
+      } else {
+        // 歩・桂・銀・金：相手玉に1マスの利き（桂は桂馬飛び）が届くマスだけが王手になる
+        for (let direct = 0; direct <= 11; direct++) {
+          if (!Koma.canMove(koma, direct)) continue;
+          const suji = gs - Koma.diffSuji[direct];
+          const dan = gd - Koma.diffDan[direct];
+          if (suji < 1 || suji > 9 || dan < 1 || dan > 9) continue;
+          if (k.ban[suji][dan] !== Koma.EMPTY) continue;
+          this.addCheckDrop(k, list, koma, dropFrom, suji, dan);
+        }
+      }
+    }
+    // 4. 候補にだけ、自殺手や王手放置の確認（局面を書き換える重い確認）を行う
+    return this.removeSelfMate(k, list);
+  }
+  // 飛び利きを持つ駒種（香・角・飛・馬・竜）か。竜・馬は1マスの動きもあるが、
+  // 距離による絞り込みでは飛び駒として扱えば漏れない
+  static isSlider(komashu) {
+    return (
+      komashu === Koma.KYO ||
+      komashu === Koma.KAK ||
+      komashu === Koma.HI ||
+      komashu === Koma.UMA ||
+      komashu === Koma.RYU
+    );
+  }
+  static offsetToDirect(index) {
+    if (GenerateMoves.offsetToDirectTable === null) {
+      const table = new Array(25).fill(-1);
+      for (let direct = 0; direct <= 11; direct++) {
+        table[(Koma.diffDan[direct] + 2) * 5 + (Koma.diffSuji[direct] + 2)] = direct;
+      }
+      GenerateMoves.offsetToDirectTable = table;
+    }
+    return GenerateMoves.offsetToDirectTable[index];
+  }
+  /* (fromSuji, fromDan) から (toSuji, toDan) に動いた駒 moved（成った場合は成った後の駒）が、
+      移動先から (gs, gd) の相手玉に利くか（直接王手になるか）を、局面を書き換えずに判定する。
+      飛び利きの途中のマスは盤面で空きを確認するが、移動元のマスは空いているものとして扱う。 */
+  static givesDirectCheck(k, moved, fromSuji, fromDan, toSuji, toDan, gs, gd) {
+    const ds = gs - toSuji;
+    const dd = gd - toDan;
+    // 玉の隣のマス、または桂馬飛びの位置関係
+    if (ds >= -2 && ds <= 2 && dd >= -2 && dd <= 2) {
+      const direct = GenerateMoves.offsetToDirect((dd + 2) * 5 + (ds + 2));
+      if (direct >= 0) {
+        if (Koma.canMove(moved, direct)) return true;
+        return direct <= 7 && Koma.canJump(moved, direct);
+      }
+    }
+    // 同じ筋・段・斜めの線上で2マス以上離れている場合は、飛び利き
+    const absS = ds < 0 ? -ds : ds;
+    const absD = dd < 0 ? -dd : dd;
+    if (!(ds === 0 || dd === 0 || absS === absD)) return false;
+    const stepS = ds > 0 ? 1 : ds < 0 ? -1 : 0;
+    const stepD = dd > 0 ? 1 : dd < 0 ? -1 : 0;
+    const direct = GenerateMoves.offsetToDirect((stepD + 2) * 5 + (stepS + 2));
+    if (!Koma.canJump(moved, direct)) return false;
+    // 移動先と玉の間のマスが全て空いているか（移動元のマスは空きとみなす）
+    let suji = toSuji + stepS;
+    let dan = toDan + stepD;
+    while (suji !== gs || dan !== gd) {
+      if (k.ban[suji][dan] !== Koma.EMPTY && !(suji === fromSuji && dan === fromDan)) return false;
+      suji += stepS;
+      dan += stepD;
+    }
+    return true;
+  }
+  // (suji, dan) が、相手玉 (gs, gd) から向き direct の飛び利きが来る側への半直線上にあるか。
+  // 開き王手の判定で、ブロッカーの移動先が線の上に残る（利きを塞いだまま）かどうかを見るのに使う。
+  static isOnRay(gs, gd, direct, suji, dan) {
+    const dSuji = Koma.diffSuji[direct];
+    const dDan = Koma.diffDan[direct];
+    // 玉から見た位置が、(-dSuji, -dDan) の正の倍数になっているか
+    const ts = gs - suji;
+    const td = gd - dan;
+    const m = dSuji !== 0 ? ts / dSuji : td / dDan;
+    return m > 0 && ts === m * dSuji && td === m * dDan;
+  }
+  // 王手になるマスへ持ち駒を打つ手を、打てる場合だけlistに加える。
+  // 行き所のない駒、二歩、打ち歩詰めは除外する（generateLegalMovesと同じ条件）。
+  static addCheckDrop(k, list, koma, dropFrom, suji, dan) {
+    const komashu = Koma.getKomashu(koma);
+    const teban = k.teban;
+    if (komashu === Koma.FU || komashu === Koma.KYO) {
+      if (teban === SENTE && dan === 1) return;
+      if (teban === GOTE && dan === 9) return;
+    }
+    if (komashu === Koma.KEI) {
+      if (teban === SENTE && dan <= 2) return;
+      if (teban === GOTE && dan >= 8) return;
+    }
+    if (komashu === Koma.FU && this.isNifu(k, suji)) return;
+    const te = new Te(koma, dropFrom, new Position(suji, dan), false, Koma.EMPTY);
+    if (komashu === Koma.FU && this.isUtifudume(k, te)) return;
+    list.push(te);
   }
   // 盤上の特定の駒一つ分についての手を生成する
   // capturesOnlyがtrueの場合は、駒を取る手だけを生成する
@@ -319,6 +628,18 @@ class GenerateMoves {
     return false;
   }
 }
+// hasLegalEvasionの作業用。呼び出しのたびに配列を作らないよう使い回す。
+// （打ち歩詰めの判定から hasLegalEvasion が入れ子で呼ばれることがあるが、
+//   それは3（打つ手）の段階で、この配列はもう使っていないので問題ない）
+GenerateMoves.evasionWork = [];
+// generateCheckMovesの作業用。呼び出しのたびに配列を作らないよう使い回す
+GenerateMoves.blockerDirWork = new Array(100).fill(-1);
+GenerateMoves.checkMoveWork = [];
+// 玉と移動先の位置の差（段の差+2）*5 +（筋の差+2）から、
+// 「移動先にいる駒がその向きに動くと玉のマスに届く」方向（0～11）を引く表。該当しなければ -1。
+// トランスパイル後のファイルではKomaクラスがこのクラスより後に定義されるため、
+// クラス定義の時点では作らず、最初に使うときに作る。
+GenerateMoves.offsetToDirectTable = null;
 /* 定跡（序盤の駒組みの計画）を扱うクラス
 
   戦法ごとに「自分がやりたい手を順番に並べたリスト（計画リスト）」だけを持つ。
@@ -799,6 +1120,10 @@ class Kyokumen {
     // 盤面や持駒を直接書き換えた場合は、initHashで再計算すること。
     this.hashHi = 0;
     this.hashLo = 0;
+    // 対局開始から指された手数（初期局面は0。次に指す手は tesu + 1 手目）。
+    // moveで1増え、backで1減る。局面ハッシュには含めない。
+    // 途中局面から対局を始める場合は、その局面までの手数をここに設定すること。
+    this.tesu = 0;
     this.ban = Array(11);
     for (let i = 0; i < 11; i++) {
       this.ban[i] = new Array(11).fill(0);
@@ -821,6 +1146,7 @@ class Kyokumen {
     k.teban = this.teban;
     k.hashHi = this.hashHi;
     k.hashLo = this.hashLo;
+    k.tesu = this.tesu;
     return k;
   }
   // 盤上の駒と持駒から、局面ハッシュを一から計算し直す。
@@ -943,6 +1269,7 @@ class Kyokumen {
     } else if (te.koma === Koma.GOU) {
       this.kingG = te.to;
     }
+    this.tesu++;
   }
   // 手を一手巻き戻す（moveの逆）
   back(te) {
@@ -976,6 +1303,7 @@ class Kyokumen {
     } else if (te.koma === Koma.GOU) {
       this.kingG = te.from;
     }
+    this.tesu--;
   }
   // 玉の位置を再探索し設定
   researchGyoku() {
@@ -1786,6 +2114,15 @@ class Sikou {
     this.planRejects = 0;
     // このプレイヤーが指した手の数
     this.ownMoves = 0;
+    // ---- 葉の1手詰めチェックの状態（探索ごとにルートで設定する） ----
+    // [0]：先手が攻める側としてチェックするか（先手番の葉で調べる）、[1]：後手
+    this.leafMateCheck = [false, false];
+    // 計測用：葉の1手詰めチェックを呼んだ回数と、詰みが見つかった回数（探索ごと）
+    this.leafMateCalls = 0;
+    this.leafMateFound = 0;
+    // 計測用：葉で「手番側がすでに詰まされているか」を調べた回数と、詰まされていた回数（探索ごと）
+    this.leafMatedCalls = 0;
+    this.leafMatedFound = 0;
     this.config = { ...Sikou.DEFAULT_CONFIG, ...config };
     this.tt = this.config.ttBits > 0 ? new TranspositionTable(this.config.ttBits) : null;
   }
@@ -1822,8 +2159,15 @@ class Sikou {
         return mateTe;
       }
     }
+    // 葉の1手詰めチェックを、攻める側ごとに行うかどうかを決める
+    const leafMateReason = this.setupLeafMateCheck(k);
     let te = new Te(0, new Position(0, 0), new Position(0, 0), false, Koma.EMPTY);
     const eva = this.negaMax(te, k, -Sikou.INFINITE, Sikou.INFINITE, 0, this.config.depth);
+    if (this.leafMateCheck[0] || this.leafMateCheck[1]) {
+      console.log(
+        `（葉の1手詰め：先手 ${leafMateReason[0]}　後手 ${leafMateReason[1]}　1手詰め 呼び出し ${this.leafMateCalls}回・詰み ${this.leafMateFound}回　詰まされ 呼び出し ${this.leafMatedCalls}回・詰み ${this.leafMatedFound}回）`
+      );
+    }
     // 定跡（計画リスト）の手が使えるなら、そちらを優先する
     const planTe = this.choosePlanTe(k, te, eva);
     if (planTe !== null) te = planTe;
@@ -1832,6 +2176,63 @@ class Sikou {
     const end = Date.now();
     console.log(`（探索時間：${end - start} ms　評価値：${Math.floor(eva)}）`);
     return te;
+  }
+  // ---- 葉の1手詰めチェック ----
+  /* 探索の開始時（ルート）に、攻める側ごとに葉の1手詰めチェックを行うかを決め、leafMateCheckに設定する。
+      次のAかBのどちらかを満たせば、その側を攻める側としてチェックする。
+        A. 攻め側の持ち駒点 ＋ 守り側の玉の退路ボーナス ≥ LEAF_MATE_THRESHOLD
+        B. 守り側の玉の退路が0マス、かつ玉の周り8マスのうち攻め側の利きがあるマスが LEAF_MATE_ATTACKED_SQUARES 以上
+      ただし、これから指す手が LEAF_MATE_MIN_TESU 手目以内なら、どちらもチェックしない。
+      戻り値は表示用の判定結果（[先手, 後手]）。 */
+  setupLeafMateCheck(k) {
+    this.leafMateCheck[0] = false;
+    this.leafMateCheck[1] = false;
+    this.leafMateCalls = 0;
+    this.leafMateFound = 0;
+    this.leafMatedCalls = 0;
+    this.leafMatedFound = 0;
+    if (k.tesu + 1 <= Sikou.LEAF_MATE_MIN_TESU) return ['無効', '無効'];
+    const reason = ['無効', '無効'];
+    for (let side = 0; side <= 1; side++) {
+      const attacker = side === 0 ? SENTE : GOTE;
+      const defender = side === 0 ? GOTE : SENTE;
+      const king = k.searchGyoku(defender);
+      if (king.suji < 1 || king.suji > 9 || king.dan < 1 || king.dan > 9) continue;
+      // 守り側の玉の周り8マス（盤内）について、退路の数と、攻め側の利きがあるマスの数を数える。
+      // 退路＝守り側の駒がなく、攻め側の利きもないマス
+      let escapes = 0;
+      let attacked = 0;
+      for (let direct = 0; direct <= 7; direct++) {
+        const suji = king.suji + Koma.diffSuji[direct];
+        const dan = king.dan + Koma.diffDan[direct];
+        if (suji < 1 || suji > 9 || dan < 1 || dan > 9) continue;
+        const isAttacked = GenerateMoves.isSquareAttacked(k, suji, dan, defender);
+        if (isAttacked) attacked++;
+        if (!isAttacked && !Koma.isSelf(defender, k.ban[suji][dan])) escapes++;
+      }
+      // A. 持ち駒と退路による判定
+      const hand = k.hand[side];
+      let score = Math.min(
+        hand[Koma.FU] * Sikou.LEAF_MATE_HAND_VALUE[Koma.FU],
+        Sikou.LEAF_MATE_FU_MAX
+      );
+      for (let komashu = Koma.KYO; komashu <= Koma.HI; komashu++) {
+        score += hand[komashu] * Sikou.LEAF_MATE_HAND_VALUE[komashu];
+      }
+      if (escapes === 0) score += Sikou.LEAF_MATE_ESCAPE0_BONUS;
+      else if (escapes === 1) score += Sikou.LEAF_MATE_ESCAPE1_BONUS;
+      if (score >= Sikou.LEAF_MATE_THRESHOLD) {
+        this.leafMateCheck[side] = true;
+        reason[side] = `有効(持ち駒 ${score}点)`;
+        continue;
+      }
+      // B. 盤上の駒による判定
+      if (escapes === 0 && attacked >= Sikou.LEAF_MATE_ATTACKED_SQUARES) {
+        this.leafMateCheck[side] = true;
+        reason[side] = `有効(退路0・利き${attacked}マス)`;
+      }
+    }
+    return reason;
   }
   // ---- 定跡（計画リスト） ----
   // 最初の手番で一度だけ呼ばれ、戦法を選んで計画リストを準備する。
@@ -1958,6 +2359,30 @@ class Sikou {
     // 探索深さが最大に達していたら、駒の取り合いが落ち着くまで
     // 静止探索で読み進めた上で評価を行い、探索終了
     if (depth >= depthMax) {
+      const side = k.teban === SENTE ? 0 : 1;
+      // 葉の詰みチェック（2）：直前に指した側（相手）が攻める側としてチェック対象なら、
+      // 葉の手番側がすでに詰まされていないかを調べる。
+      // 葉では合法手を生成しないため、最後の1手で詰まされた局面も、このチェックがなければ
+      // そのまま静止探索で普通の評価値になってしまう。
+      // 王手を受けていて逃れる手が1つもなければ、合法手がない場合と同じく詰まされた評価値を返す
+      if (this.leafMateCheck[1 - side]) {
+        if (GenerateMoves.isGyokuAttacked(k, k.teban)) {
+          this.leafMatedCalls++;
+          if (!GenerateMoves.hasLegalEvasion(k)) {
+            this.leafMatedFound++;
+            return -(Sikou.INFINITE - depth);
+          }
+        }
+      }
+      // 葉の詰みチェック（1）：手番側が攻める側としてチェック対象なら、1手詰めを調べる。
+      // 詰みがあれば、次の手（depth + 1）で詰ませる評価値を返す
+      if (this.leafMateCheck[side]) {
+        this.leafMateCalls++;
+        if (Tsume.hasMateInOne(k)) {
+          this.leafMateFound++;
+          return Sikou.INFINITE - (depth + 1);
+        }
+      }
       return this.quiescence(k, alpha, beta, 0);
     }
     // この局面からの残りの探索深さ
@@ -2136,11 +2561,32 @@ Sikou.QS_DEPTH_MAX = 6;
 Sikou.MATE_BOUND = Sikou.INFINITE - 100;
 // 省略された項目に使われる既定値
 Sikou.DEFAULT_CONFIG = {
-  depth: 4,
+  depth: 5,
   josekiMaxTe: 40,
   tsumeDepth: 7,
   ttBits: 20,
 };
+// ---- 葉の1手詰めチェック ----
+// 探索の葉（静止探索に入る直前）で、次の2つを調べて詰みの評価値を返す。
+//   (1) 手番側に1手詰めがあるか（手番側が攻める側のとき）
+//   (2) 手番側がすでに詰まされているか（直前に指した側が攻める側のとき）
+// 序中盤では空振りが多く重いだけなので、探索の開始時（ルート）に攻める側ごとに
+// 「詰みそうな状況か」を判定し、その探索全体でチェックするかどうかを決める。
+// これから指す手がこの手数以内なら、葉の1手詰めチェックをしない
+Sikou.LEAF_MATE_MIN_TESU = 36;
+// 「詰みそう度」（攻め側の持ち駒点＋守り側の玉の退路ボーナス）がこの値以上ならチェックする
+Sikou.LEAF_MATE_THRESHOLD = 1100;
+// 詰みそう度を計算するための持ち駒の点数（評価関数の駒の価値とは別。インデックスは駒種）。
+// 金はトドメの駒として高く、角は詰ます状況が多くないため低く、飛は金より少し上とする
+Sikou.LEAF_MATE_HAND_VALUE = [0, 100, 290, 370, 480, 800, 600, 900];
+// 歩は何枚持っていてもこの点数まで
+Sikou.LEAF_MATE_FU_MAX = 100;
+// 守り側の玉の退路（移動可能マス）が0マス・1マスのときの加点
+Sikou.LEAF_MATE_ESCAPE0_BONUS = 150;
+Sikou.LEAF_MATE_ESCAPE1_BONUS = 50;
+// 退路が0マスで、玉の周り8マスのうち攻め側の利きがあるマスがこの数以上なら、
+// 持ち駒に関係なくチェックする（盤上の駒だけで詰む形を拾うため）
+Sikou.LEAF_MATE_ATTACKED_SQUARES = 3;
 // 計画手を採用する条件の余裕（通常探索の最善評価から、これだけ低くても採用する）。歩1枚分
 Sikou.JOSEKI_MARGIN = 100;
 // 計画手がマージン判定でこの回数却下されたら、計画をやめる
@@ -2349,6 +2795,23 @@ class Tsume {
     }
     return null;
   }
+  /* 手番側に1手詰めがあるかだけを返す（探索の葉での1手詰めチェック用）。
+      search(k, 1) と同じ判定だが、ノード数の数えや最初の一手の記録をしない分だけ軽い。
+      局面kは途中で書き換えるが、リターン時には元に戻っている。 */
+  static hasMateInOne(k) {
+    const checkTe = GenerateMoves.generateCheckMoves(k);
+    for (let i = 0; i < checkTe.length; i++) {
+      const te = checkTe[i];
+      k.move(te);
+      k.teban = k.teban === SENTE ? GOTE : SENTE;
+      // 王手をかけた後、受け方に逃れる手が1つもなければ詰み
+      const mated = !GenerateMoves.hasLegalEvasion(k);
+      k.back(te);
+      k.teban = k.teban === SENTE ? GOTE : SENTE;
+      if (mated) return true;
+    }
+    return false;
+  }
   // 攻め方の手番。残りdepth手（攻め方の手を含む）以内に詰ませられるかを返す。
   orNode(k, depth, isRoot) {
     if (depth <= 0) return false;
@@ -2382,12 +2845,13 @@ class Tsume {
       return false;
     }
     this.nodes++;
+    // 手数を使い切っている（攻め方の最後の王手の直後）なら、詰んでいるかどうかだけを判定する。
+    // 応手を全て生成する必要はなく、逃れる手が1つでも見つかれば詰みではない
+    if (depth <= 0) return !GenerateMoves.hasLegalEvasion(k);
     // 王手がかかっているので、合法手は王手回避の手だけになる
     const legalTe = GenerateMoves.generateLegalMoves(k);
     // 応手がなければ詰み
     if (legalTe.length === 0) return true;
-    // 手数を使い切っていれば、詰んでいないので失敗
-    if (depth <= 0) return false;
     for (let i = 0; i < legalTe.length; i++) {
       const te = legalTe[i];
       k.move(te);
