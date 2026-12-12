@@ -47,6 +47,24 @@ class Tsume {
     return null;
   }
 
+  /* 手番側に1手詰めがあるかだけを返す（探索の葉での1手詰めチェック用）。
+    search(k, 1) と同じ判定だが、ノード数の数えや最初の一手の記録をしない分だけ軽い。
+    局面kは途中で書き換えるが、リターン時には元に戻っている。 */
+  static hasMateInOne(k: Kyokumen): boolean {
+    const checkTe: Te[] = GenerateMoves.generateCheckMoves(k);
+    for (let i: number = 0; i < checkTe.length; i++) {
+      const te: Te = checkTe[i];
+      k.move(te);
+      k.teban = k.teban === SENTE ? GOTE : SENTE;
+      // 王手をかけた後、受け方に逃れる手が1つもなければ詰み
+      const mated: boolean = !GenerateMoves.hasLegalEvasion(k);
+      k.back(te);
+      k.teban = k.teban === SENTE ? GOTE : SENTE;
+      if (mated) return true;
+    }
+    return false;
+  }
+
   // 攻め方の手番。残りdepth手（攻め方の手を含む）以内に詰ませられるかを返す。
   private orNode(k: Kyokumen, depth: number, isRoot: boolean): boolean {
     if (depth <= 0) return false;

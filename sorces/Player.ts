@@ -127,6 +127,26 @@ class Sikou implements Player {
     ttBits: 20
   };
 
+  // ---- 葉の1手詰めチェック ----
+  // 探索の葉（静止探索に入る直前）で、手番側に1手詰めがあれば詰みの評価値を返す。
+  // 序中盤では空振りが多く重いだけなので、探索の開始時（ルート）に攻める側ごとに
+  // 「詰みそうな状況か」を判定し、その探索全体でチェックするかどうかを決める。
+  // これから指す手がこの手数以内なら、葉の1手詰めチェックをしない
+  static readonly LEAF_MATE_MIN_TESU = 36;
+  // 「詰みそう度」（攻め側の持ち駒点＋守り側の玉の退路ボーナス）がこの値以上ならチェックする
+  static readonly LEAF_MATE_THRESHOLD = 1100;
+  // 詰みそう度を計算するための持ち駒の点数（評価関数の駒の価値とは別。インデックスは駒種）。
+  // 金はトドメの駒として高く、角は詰ます状況が多くないため低く、飛は金より少し上とする
+  static readonly LEAF_MATE_HAND_VALUE: number[] = [0, 100, 290, 370, 480, 800, 600, 900];
+  // 歩は何枚持っていてもこの点数まで
+  static readonly LEAF_MATE_FU_MAX = 100;
+  // 守り側の玉の退路（移動可能マス）が0マス・1マスのときの加点
+  static readonly LEAF_MATE_ESCAPE0_BONUS = 150;
+  static readonly LEAF_MATE_ESCAPE1_BONUS = 50;
+  // 退路が0マスで、玉の周り8マスのうち攻め側の利きがあるマスがこの数以上なら、
+  // 持ち駒に関係なくチェックする（盤上の駒だけで詰む形を拾うため）
+  static readonly LEAF_MATE_ATTACKED_SQUARES = 3;
+
   // 計画手を採用する条件の余裕（通常探索の最善評価から、これだけ低くても採用する）。歩1枚分
   static readonly JOSEKI_MARGIN = 100;
   // 計画手がマージン判定でこの回数却下されたら、計画をやめる
@@ -153,6 +173,13 @@ class Sikou implements Player {
   private planRejects: number = 0;
   // このプレイヤーが指した手の数
   private ownMoves: number = 0;
+
+  // ---- 葉の1手詰めチェックの状態（探索ごとにルートで設定する） ----
+  // [0]：先手が攻める側としてチェックするか（先手番の葉で調べる）、[1]：後手
+  private leafMateCheck: boolean[] = [false, false];
+  // 計測用：葉の1手詰めチェックを呼んだ回数と、詰みが見つかった回数（探索ごと）
+  private leafMateCalls: number = 0;
+  private leafMateFound: number = 0;
 
   // 一部の項目だけを指定してもよい。省略した項目はDEFAULT_CONFIGの値となる。
   constructor(config: Partial<SikouConfig> = {}) {
@@ -195,8 +222,14 @@ class Sikou implements Player {
       }
     }
 
+    // 葉の1手詰めチェックを、攻める側ごとに行うかどうかを決める
+    const leafMateReason: string[] = this.setupLeafMateCheck(k);
+
     let te: Te = new Te(0, new Position(0, 0), new Position(0, 0), false, Koma.EMPTY);
     const eva = this.negaMax(te, k, -Sikou.INFINITE, Sikou.INFINITE , 0, this.config.depth);
+    if(this.leafMateCheck[0] || this.leafMateCheck[1]) {
+      console.log(`（葉の1手詰め：先手 ${leafMateReason[0]}　後手 ${leafMateReason[1]}　呼び出し ${this.leafMateCalls}回　詰み ${this.leafMateFound}回）`);
+    }
 
     // 定跡（計画リスト）の手が使えるなら、そちらを優先する
     const planTe: Te | null = this.choosePlanTe(k, te, eva);
@@ -207,6 +240,64 @@ class Sikou implements Player {
     const end: number = Date.now();
     console.log(`（探索時間：${end - start} ms　評価値：${Math.floor(eva)}）`);
     return te;
+  }
+
+  // ---- 葉の1手詰めチェック ----
+
+  /* 探索の開始時（ルート）に、攻める側ごとに葉の1手詰めチェックを行うかを決め、leafMateCheckに設定する。
+    次のAかBのどちらかを満たせば、その側を攻める側としてチェックする。
+      A. 攻め側の持ち駒点 ＋ 守り側の玉の退路ボーナス ≥ LEAF_MATE_THRESHOLD
+      B. 守り側の玉の退路が0マス、かつ玉の周り8マスのうち攻め側の利きがあるマスが LEAF_MATE_ATTACKED_SQUARES 以上
+    ただし、これから指す手が LEAF_MATE_MIN_TESU 手目以内なら、どちらもチェックしない。
+    戻り値は表示用の判定結果（[先手, 後手]）。 */
+  private setupLeafMateCheck(k: Kyokumen): string[] {
+    this.leafMateCheck[0] = false;
+    this.leafMateCheck[1] = false;
+    this.leafMateCalls = 0;
+    this.leafMateFound = 0;
+    if(k.tesu + 1 <= Sikou.LEAF_MATE_MIN_TESU) return ['無効', '無効'];
+
+    const reason: string[] = ['無効', '無効'];
+    for(let side: number = 0; side <= 1; side++) {
+      const attacker: number = side === 0 ? SENTE : GOTE;
+      const defender: number = side === 0 ? GOTE : SENTE;
+      const king: Position = k.searchGyoku(defender);
+      if(king.suji < 1 || king.suji > 9 || king.dan < 1 || king.dan > 9) continue;
+
+      // 守り側の玉の周り8マス（盤内）について、退路の数と、攻め側の利きがあるマスの数を数える。
+      // 退路＝守り側の駒がなく、攻め側の利きもないマス
+      let escapes: number = 0;
+      let attacked: number = 0;
+      for(let direct: number = 0; direct <= 7; direct++) {
+        const suji: number = king.suji + Koma.diffSuji[direct];
+        const dan: number = king.dan + Koma.diffDan[direct];
+        if(suji < 1 || suji > 9 || dan < 1 || dan > 9) continue;
+        const isAttacked: boolean = GenerateMoves.isSquareAttacked(k, suji, dan, defender);
+        if(isAttacked) attacked++;
+        if(!isAttacked && !Koma.isSelf(defender, k.ban[suji][dan])) escapes++;
+      }
+
+      // A. 持ち駒と退路による判定
+      const hand: number[] = k.hand[side];
+      let score: number = Math.min(hand[Koma.FU] * Sikou.LEAF_MATE_HAND_VALUE[Koma.FU], Sikou.LEAF_MATE_FU_MAX);
+      for(let komashu: number = Koma.KYO; komashu <= Koma.HI; komashu++) {
+        score += hand[komashu] * Sikou.LEAF_MATE_HAND_VALUE[komashu];
+      }
+      if(escapes === 0) score += Sikou.LEAF_MATE_ESCAPE0_BONUS;
+      else if(escapes === 1) score += Sikou.LEAF_MATE_ESCAPE1_BONUS;
+      if(score >= Sikou.LEAF_MATE_THRESHOLD) {
+        this.leafMateCheck[side] = true;
+        reason[side] = `有効(持ち駒 ${score}点)`;
+        continue;
+      }
+
+      // B. 盤上の駒による判定
+      if(escapes === 0 && attacked >= Sikou.LEAF_MATE_ATTACKED_SQUARES) {
+        this.leafMateCheck[side] = true;
+        reason[side] = `有効(退路0・利き${attacked}マス)`;
+      }
+    }
+    return reason;
   }
 
   // ---- 定跡（計画リスト） ----
@@ -337,6 +428,15 @@ class Sikou implements Player {
     // 探索深さが最大に達していたら、駒の取り合いが落ち着くまで
     // 静止探索で読み進めた上で評価を行い、探索終了
     if(depth >= depthMax) {
+      // 葉の1手詰めチェック：手番側が攻める側としてチェック対象なら、1手詰めを調べる。
+      // 詰みがあれば、次の手（depth + 1）で詰ませる評価値を返す
+      if(this.leafMateCheck[k.teban === SENTE ? 0 : 1]) {
+        this.leafMateCalls++;
+        if(Tsume.hasMateInOne(k)) {
+          this.leafMateFound++;
+          return Sikou.INFINITE - (depth + 1);
+        }
+      }
       return this.quiescence(k, alpha, beta, 0);
     }
 

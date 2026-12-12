@@ -10,6 +10,10 @@ class Kyokumen {
   // 盤面や持駒を直接書き換えた場合は、initHashで再計算すること。
   hashHi: number = 0;
   hashLo: number = 0;
+  // 対局開始から指された手数（初期局面は0。次に指す手は tesu + 1 手目）。
+  // moveで1増え、backで1減る。局面ハッシュには含めない。
+  // 途中局面から対局を始める場合は、その局面までの手数をここに設定すること。
+  tesu: number = 0;
 
   constructor() {
     this.ban = Array(11);
@@ -35,6 +39,7 @@ class Kyokumen {
     k.teban = this.teban;
     k.hashHi = this.hashHi;
     k.hashLo = this.hashLo;
+    k.tesu = this.tesu;
     return k;
   }
 
@@ -171,6 +176,8 @@ class Kyokumen {
     } else if(te.koma === Koma.GOU) {
       this.kingG = te.to;
     }
+
+    this.tesu++;
   }
 
   // 手を一手巻き戻す（moveの逆）
@@ -208,6 +215,8 @@ class Kyokumen {
     } else if(te.koma === Koma.GOU) {
       this.kingG = te.from;
     }
+
+    this.tesu--;
   }
 
   // 玉の位置を再探索し設定
