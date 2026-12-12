@@ -128,7 +128,9 @@ class Sikou implements Player {
   };
 
   // ---- 葉の1手詰めチェック ----
-  // 探索の葉（静止探索に入る直前）で、手番側に1手詰めがあれば詰みの評価値を返す。
+  // 探索の葉（静止探索に入る直前）で、次の2つを調べて詰みの評価値を返す。
+  //   (1) 手番側に1手詰めがあるか（手番側が攻める側のとき）
+  //   (2) 手番側がすでに詰まされているか（直前に指した側が攻める側のとき）
   // 序中盤では空振りが多く重いだけなので、探索の開始時（ルート）に攻める側ごとに
   // 「詰みそうな状況か」を判定し、その探索全体でチェックするかどうかを決める。
   // これから指す手がこの手数以内なら、葉の1手詰めチェックをしない
@@ -180,6 +182,9 @@ class Sikou implements Player {
   // 計測用：葉の1手詰めチェックを呼んだ回数と、詰みが見つかった回数（探索ごと）
   private leafMateCalls: number = 0;
   private leafMateFound: number = 0;
+  // 計測用：葉で「手番側がすでに詰まされているか」を調べた回数と、詰まされていた回数（探索ごと）
+  private leafMatedCalls: number = 0;
+  private leafMatedFound: number = 0;
 
   // 一部の項目だけを指定してもよい。省略した項目はDEFAULT_CONFIGの値となる。
   constructor(config: Partial<SikouConfig> = {}) {
@@ -228,7 +233,7 @@ class Sikou implements Player {
     let te: Te = new Te(0, new Position(0, 0), new Position(0, 0), false, Koma.EMPTY);
     const eva = this.negaMax(te, k, -Sikou.INFINITE, Sikou.INFINITE , 0, this.config.depth);
     if(this.leafMateCheck[0] || this.leafMateCheck[1]) {
-      console.log(`（葉の1手詰め：先手 ${leafMateReason[0]}　後手 ${leafMateReason[1]}　呼び出し ${this.leafMateCalls}回　詰み ${this.leafMateFound}回）`);
+      console.log(`（葉の1手詰め：先手 ${leafMateReason[0]}　後手 ${leafMateReason[1]}　1手詰め 呼び出し ${this.leafMateCalls}回・詰み ${this.leafMateFound}回　詰まされ 呼び出し ${this.leafMatedCalls}回・詰み ${this.leafMatedFound}回）`);
     }
 
     // 定跡（計画リスト）の手が使えるなら、そちらを優先する
@@ -255,6 +260,8 @@ class Sikou implements Player {
     this.leafMateCheck[1] = false;
     this.leafMateCalls = 0;
     this.leafMateFound = 0;
+    this.leafMatedCalls = 0;
+    this.leafMatedFound = 0;
     if(k.tesu + 1 <= Sikou.LEAF_MATE_MIN_TESU) return ['無効', '無効'];
 
     const reason: string[] = ['無効', '無効'];
@@ -428,9 +435,24 @@ class Sikou implements Player {
     // 探索深さが最大に達していたら、駒の取り合いが落ち着くまで
     // 静止探索で読み進めた上で評価を行い、探索終了
     if(depth >= depthMax) {
-      // 葉の1手詰めチェック：手番側が攻める側としてチェック対象なら、1手詰めを調べる。
+      const side: number = k.teban === SENTE ? 0 : 1;
+      // 葉の詰みチェック（2）：直前に指した側（相手）が攻める側としてチェック対象なら、
+      // 葉の手番側がすでに詰まされていないかを調べる。
+      // 葉では合法手を生成しないため、最後の1手で詰まされた局面も、このチェックがなければ
+      // そのまま静止探索で普通の評価値になってしまう。
+      // 王手を受けていて逃れる手が1つもなければ、合法手がない場合と同じく詰まされた評価値を返す
+      if(this.leafMateCheck[1 - side]) {
+        if(GenerateMoves.isGyokuAttacked(k, k.teban)) {
+          this.leafMatedCalls++;
+          if(!GenerateMoves.hasLegalEvasion(k)) {
+            this.leafMatedFound++;
+            return -(Sikou.INFINITE - depth);
+          }
+        }
+      }
+      // 葉の詰みチェック（1）：手番側が攻める側としてチェック対象なら、1手詰めを調べる。
       // 詰みがあれば、次の手（depth + 1）で詰ませる評価値を返す
-      if(this.leafMateCheck[k.teban === SENTE ? 0 : 1]) {
+      if(this.leafMateCheck[side]) {
         this.leafMateCalls++;
         if(Tsume.hasMateInOne(k)) {
           this.leafMateFound++;
