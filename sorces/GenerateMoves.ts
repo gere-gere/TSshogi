@@ -22,31 +22,39 @@ class GenerateMoves {
   // Positionを生成せず、筋と段を数値のまま扱うことで軽量化している
   static isGyokuAttacked(k: Kyokumen, teban: number): boolean {
     const gyokuPosition: Position = k.searchGyoku(teban);
-    const gyokuSuji: number = gyokuPosition.suji;
-    const gyokuDan: number = gyokuPosition.dan;
+    return this.isSquareAttacked(k, gyokuPosition.suji, gyokuPosition.dan, teban);
+  }
 
-    // 玉の周辺（桂馬飛びを含む）から相手の駒が利いていたら王手
+  // (suji, dan)のマスに、tebanの相手側の駒が利いているかを判定する。
+  // 王手の判定（isGyokuAttacked）のほか、評価関数で相手玉の周りのマスへの利きを数えるのにも使う。
+  // 飛び利きを調べる際、teban側の玉はさえぎる駒として扱わない（すり抜ける）。
+  // 玉の隣のマスを調べるとき、玉の向こう側から来る飛び利きも、玉の退路を塞いでいると見なすため。
+  // 王手の判定では玉のマス自体を調べるので、この扱いは結果に影響しない。
+  static isSquareAttacked(k: Kyokumen, targetSuji: number, targetDan: number, teban: number): boolean {
+    const selfGyoku: number = teban + Koma.OU;
+
+    // 周辺（桂馬飛びを含む）から相手の駒が利いていたら真
     for (let direct: number = 0; direct <= 11; direct++) {
-      const koma: number = k.getKoma(gyokuSuji - Koma.diffSuji[direct], gyokuDan - Koma.diffDan[direct]);
+      const koma: number = k.getKoma(targetSuji - Koma.diffSuji[direct], targetDan - Koma.diffDan[direct]);
       if (Koma.isEnemy(teban, koma) && Koma.canMove(koma, direct)) return true;
     }
 
-    // 玉周りの８方向からの飛び利きがあったら王手
+    // ８方向からの飛び利きがあったら真
     for (let direct: number = 0; direct <= 7; direct++) {
       const diffSuji: number = Koma.diffSuji[direct];
       const diffDan: number = Koma.diffDan[direct];
-      let suji: number = gyokuSuji - diffSuji;
-      let dan: number = gyokuDan - diffDan;
-      // 盤内にいる間、玉から離れる方向に一マスずつ調べる
+      let suji: number = targetSuji - diffSuji;
+      let dan: number = targetDan - diffDan;
+      // 盤内にいる間、調べるマスから離れる方向に一マスずつ調べる
       while (suji >= 1 && suji <= 9 && dan >= 1 && dan <= 9) {
         const koma: number = k.ban[suji][dan];
-        if (koma !== Koma.EMPTY) {
-          // 相手の駒でさえぎられていて、その駒がその方向に飛べるなら王手
+        if (koma !== Koma.EMPTY && koma !== selfGyoku) {
+          // 相手の駒でさえぎられていて、その駒がその方向に飛べるなら利きがある
           if (Koma.isEnemy(teban, koma) && Koma.canJump(koma, direct)) return true;
-          // 味方駒、または王手ではない相手の駒でさえぎられていたのでこの方向は問題なし
+          // 味方駒、または飛べない相手の駒でさえぎられていたのでこの方向は利きなし
           break;
         }
-        // 駒がなかったので一マス進める
+        // 駒がなかった（またはteban側の玉だった）ので一マス進める
         suji -= diffSuji;
         dan -= diffDan;
       }

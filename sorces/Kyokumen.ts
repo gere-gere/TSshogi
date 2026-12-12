@@ -438,8 +438,29 @@ class Kyokumen {
     return sum < Kyokumen.KING_GUARD_MAX ? sum : Kyokumen.KING_GUARD_MAX;
   }
 
+  // 相手玉の周りのマスへの利きの評価。利きのあるマス1つあたりの評価値。
+  // 玉の退路を塞いでいることを評価するので、同じマスに複数の利きがあっても1マスとして数える。
+  static readonly KING_ATTACK_UNIT: number = 10;
+
+  // kingの位置にいる玉の周り8マス（盤内のみ）のうち、attacker側の駒の利きがあるマスの数を返す
+  private attackedSquares(king: Position, attacker: number): number {
+    // isSquareAttackedは「渡した手番の相手側の利き」を調べるので、玉の持ち主の手番を渡す
+    const defender: number = attacker === SENTE ? GOTE : SENTE;
+    let count: number = 0;
+    for(let dSuji: number = -1; dSuji <= 1; dSuji++) {
+      for(let dDan: number = -1; dDan <= 1; dDan++) {
+        if(dSuji === 0 && dDan === 0) continue;
+        const suji: number = king.suji + dSuji;
+        const dan: number = king.dan + dDan;
+        if(suji < 1 || suji > 9 || dan < 1 || dan > 9) continue;
+        if(GenerateMoves.isSquareAttacked(this, suji, dan, defender)) count++;
+      }
+    }
+    return count;
+  }
+
   // 局面評価関数。駒の価値の総和に、飛・角・竜・馬の利きの加点と、
-  // 玉の守りの加点を加えたもの。
+  // 玉の守りの加点、相手玉の周りへの利きの加点を加えたもの。
   // 評価方法を発展させる際はここに各基準を追記していく
   evaluate(): number {
     let eva: number = 0;
@@ -485,6 +506,9 @@ class Kyokumen {
     // 玉の守り。先手の守りは加点、後手の守りは減点
     eva += Kyokumen.KING_GUARD_UNIT *
       (this.guardPoints(this.kingS, SENTE) - this.guardPoints(this.kingG, GOTE));
+    // 相手玉の周りへの利き。先手が後手玉の周りに利かせていれば加点、後手が先手玉の周りに利かせていれば減点
+    eva += Kyokumen.KING_ATTACK_UNIT *
+      (this.attackedSquares(this.kingG, SENTE) - this.attackedSquares(this.kingS, GOTE));
     return eva;
   }
 
