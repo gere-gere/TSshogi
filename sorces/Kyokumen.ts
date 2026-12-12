@@ -442,21 +442,106 @@ class Kyokumen {
   // 玉の退路を塞いでいることを評価するので、同じマスに複数の利きがあっても1マスとして数える。
   static readonly KING_ATTACK_UNIT: number = 10;
 
-  // kingの位置にいる玉の周り8マス（盤内のみ）のうち、attacker側の駒の利きがあるマスの数を返す
+  // 評価関数の盤面走査のついでに集める、飛び駒（香・角・飛・馬・竜）の位置。
+  // 添字0が先手、1が後手。成香は飛び駒ではないので含めない。
+  // 片側の飛び駒は最大で香4＋角系2＋飛系2の8枚。評価のたびに配列を作らないよう使い回す。
+  private static readonly sliderSuji: number[][] = [new Array(8).fill(0), new Array(8).fill(0)];
+  private static readonly sliderDan: number[][] = [new Array(8).fill(0), new Array(8).fill(0)];
+  private static readonly sliderCount: number[] = [0, 0];
+
+  // 筋・段の増分（それぞれ-1, 0, 1）から、Koma.diffSuji / diffDan の方向番号（0～7）を引く表。
+  // 添字は (段の増分+1)*3 + (筋の増分+1)。増分が両方0の場所は使わない。
+  private static readonly DIRECTION_INDEX: number[] = (() => {
+    const table: number[] = new Array(9).fill(-1);
+    for(let direct: number = 0; direct <= 7; direct++) {
+      table[(Koma.diffDan[direct] + 1) * 3 + (Koma.diffSuji[direct] + 1)] = direct;
+    }
+    return table;
+  })();
+
+  // kingの位置にいる玉の周り8マス（盤内のみ）のうち、attacker側の駒の利きがあるマスの数を返す。
+  // GenerateMoves.isSquareAttackedで8マスを1つずつ調べるのと同じ結果になるが、
+  // マスごとに周りを調べ直す代わりに、攻める側の駒を起点に「どのマスに利いているか」を印付けして軽くしている。
+  // 飛び駒の位置（sliderSuji等）が集めてあることが前提なので、evaluateの盤面走査の後に呼ぶこと。
   private attackedSquares(king: Position, attacker: number): number {
-    // isSquareAttackedは「渡した手番の相手側の利き」を調べるので、玉の持ち主の手番を渡す
-    const defender: number = attacker === SENTE ? GOTE : SENTE;
-    let count: number = 0;
-    for(let dSuji: number = -1; dSuji <= 1; dSuji++) {
-      for(let dDan: number = -1; dDan <= 1; dDan++) {
-        if(dSuji === 0 && dDan === 0) continue;
-        const suji: number = king.suji + dSuji;
-        const dan: number = king.dan + dDan;
-        if(suji < 1 || suji > 9 || dan < 1 || dan > 9) continue;
-        if(GenerateMoves.isSquareAttacked(this, suji, dan, defender)) count++;
+    const kSuji: number = king.suji;
+    const kDan: number = king.dan;
+    if(kSuji < 1 || kSuji > 9 || kDan < 1 || kDan > 9) return 0;
+    const defenderGyoku: number = (attacker === SENTE ? GOTE : SENTE) + Koma.OU;
+    // 利きのあるマスの印。玉から見た位置 (段の差+1)*3 + (筋の差+1) 番目のビットを立てる（中央の4番は玉自身）
+    let mark: number = 0;
+
+    // (1) 1マスだけ動く利き（桂馬飛びを含む）。
+    // 玉の周り8マスに届きうるのは、玉から筋±2・段±3の範囲にいる駒だけなので、その範囲だけ調べる。
+    const sujiMin: number = kSuji - 2 < 1 ? 1 : kSuji - 2;
+    const sujiMax: number = kSuji + 2 > 9 ? 9 : kSuji + 2;
+    const danMin: number = kDan - 3 < 1 ? 1 : kDan - 3;
+    const danMax: number = kDan + 3 > 9 ? 9 : kDan + 3;
+    for(let suji: number = sujiMin; suji <= sujiMax; suji++) {
+      for(let dan: number = danMin; dan <= danMax; dan++) {
+        const koma: number = this.ban[suji][dan];
+        if((koma & attacker) === 0) continue;
+        for(let direct: number = 0; direct <= 11; direct++) {
+          const toSuji: number = suji + Koma.diffSuji[direct];
+          const toDan: number = dan + Koma.diffDan[direct];
+          // 盤外のマスは数えない（玉が盤の端にいる場合）
+          if(toSuji < 1 || toSuji > 9 || toDan < 1 || toDan > 9) continue;
+          const ds: number = toSuji - kSuji;
+          const dd: number = toDan - kDan;
+          if(ds < -1 || ds > 1 || dd < -1 || dd > 1 || (ds === 0 && dd === 0)) continue;
+          const bit: number = 1 << ((dd + 1) * 3 + (ds + 1));
+          if((mark & bit) !== 0) continue;
+          if(Koma.canMove(koma, direct)) mark |= bit;
+        }
       }
     }
-    return count;
+
+    // (2) 飛び利き。集めておいた飛び駒ごとに、まだ印のない周りのマスと同じ線上にあって間に駒がないかを調べる。
+    // 守る側の玉はさえぎる駒として扱わない（玉の向こう側のマスへの利きも、退路を塞いでいると見なす）。
+    const side: number = attacker === SENTE ? 0 : 1;
+    const count: number = Kyokumen.sliderCount[side];
+    for(let i: number = 0; i < count; i++) {
+      const fromSuji: number = Kyokumen.sliderSuji[side][i];
+      const fromDan: number = Kyokumen.sliderDan[side][i];
+      const slider: number = this.ban[fromSuji][fromDan];
+      for(let dd: number = -1; dd <= 1; dd++) {
+        for(let ds: number = -1; ds <= 1; ds++) {
+          if(ds === 0 && dd === 0) continue;
+          const bit: number = 1 << ((dd + 1) * 3 + (ds + 1));
+          if((mark & bit) !== 0) continue;
+          const suji: number = kSuji + ds;
+          const dan: number = kDan + dd;
+          if(suji < 1 || suji > 9 || dan < 1 || dan > 9) continue;
+          const toSuji: number = suji - fromSuji;
+          const toDan: number = dan - fromDan;
+          // 同じ筋・同じ段・同じ斜めのいずれでもなければ届かない
+          if(toSuji === 0 && toDan === 0) continue;
+          if(toSuji !== 0 && toDan !== 0 && toSuji !== toDan && toSuji !== -toDan) continue;
+          const stepSuji: number = toSuji > 0 ? 1 : toSuji < 0 ? -1 : 0;
+          const stepDan: number = toDan > 0 ? 1 : toDan < 0 ? -1 : 0;
+          // 飛び駒から見てそのマスへ向かう方向に、その駒が飛べるか（角は縦横に、香は後ろに飛べないなど）
+          if(!Koma.canJump(slider, Kyokumen.DIRECTION_INDEX[(stepDan + 1) * 3 + (stepSuji + 1)])) continue;
+          // 間のマスがすべて空き（または守る側の玉）か
+          let s: number = fromSuji + stepSuji;
+          let d: number = fromDan + stepDan;
+          while(s !== suji || d !== dan) {
+            const koma: number = this.ban[s][d];
+            if(koma !== Koma.EMPTY && koma !== defenderGyoku) break;
+            s += stepSuji;
+            d += stepDan;
+          }
+          if(s === suji && d === dan) mark |= bit;
+        }
+      }
+    }
+
+    // 立っているビットの数を数える
+    let n: number = 0;
+    while(mark !== 0) {
+      mark &= mark - 1;
+      n++;
+    }
+    return n;
   }
 
   // 局面評価関数。駒の価値の総和に、飛・角・竜・馬の利きの加点と、
@@ -464,6 +549,8 @@ class Kyokumen {
   // 評価方法を発展させる際はここに各基準を追記していく
   evaluate(): number {
     let eva: number = 0;
+    Kyokumen.sliderCount[0] = 0;
+    Kyokumen.sliderCount[1] = 0;
     // 盤上の駒の価値を全て加算
     for(let suji: number = 1; suji <= 9; suji++) {
       for(let dan: number = 1; dan <= 9; dan++) {
@@ -485,6 +572,15 @@ class Kyokumen {
         eva += Kyokumen.komaValue[koma] * coefficient;
         // 飛・角・竜・馬は、飛び利きの空きマス数に応じて加点（後手は減点）
         const komashu: number = koma & 0x0f;
+        // 飛び駒の位置を控えておく（相手玉の周りへの利きの評価で使う）
+        if(komashu === Koma.KYO || komashu === Koma.KAK || komashu === Koma.HI ||
+           komashu === Koma.UMA || komashu === Koma.RYU) {
+          const side: number = (koma & SENTE) !== 0 ? 0 : 1;
+          const n: number = Kyokumen.sliderCount[side];
+          Kyokumen.sliderSuji[side][n] = suji;
+          Kyokumen.sliderDan[side][n] = dan;
+          Kyokumen.sliderCount[side] = n + 1;
+        }
         if(komashu === Koma.HI || komashu === Koma.RYU) {
           const sign: number = (koma & SENTE) !== 0 ? 1 : -1;
           eva += sign * Kyokumen.SLIDE_MOVE_VALUE * this.countSlideSquares(suji, dan, Kyokumen.ROOK_DIRS);
