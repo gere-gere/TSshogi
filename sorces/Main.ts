@@ -71,27 +71,31 @@ class Main {
   }
 
   // 起動時オプションの説明
-  static readonly USAGE: string = [
-    '使い方: node TSshogi.js [オプション] [棋譜ファイル名]',
-    '',
-    '  --sente=ai|human   先手をAIにするか人間にするか（省略時は human）',
-    '  --gote=ai|human    後手をAIにするか人間にするか（省略時は ai）',
-    '  --help             この説明を表示して終了',
-    '',
-    '  棋譜ファイル名     ../kifu/ にあるCSA形式の棋譜を読み込み、その局面から始める',
-    '',
-    '  例）node TSshogi.js --sente=ai --gote=human'
-  ].join('\n');
+  // （Sikou の定数を参照するため、クラスの読み込み時ではなく呼び出し時に文字列を作る）
+  static usage(): string {
+    return [
+      '使い方: node TSshogi.js [オプション] [棋譜ファイル名]',
+      '',
+      '  --sente=ai|human   先手をAIにするか人間にするか（省略時は human）',
+      '  --gote=ai|human    後手をAIにするか人間にするか（省略時は ai）',
+      `  --resign=on|off    AIが投了するか（省略時は off）。on なら評価値が -${Sikou.RESIGN_EVAL} 以下で投了する`,
+      '  --help             この説明を表示して終了',
+      '',
+      '  棋譜ファイル名     ../kifu/ にあるCSA形式の棋譜を読み込み、その局面から始める',
+      '',
+      '  例）node TSshogi.js --sente=ai --gote=human'
+    ].join('\n');
+  }
 
   /* 起動時オプション（コマンドラインの引数）を解析する。
     「--」で始まるものはオプション、それ以外は棋譜ファイル名として扱う。
     誤りがあれば説明を表示して null を返す。 */
-  static parseArgs(args: string[]): { sente: string, gote: string, kifu: string | null } | null {
-    const result: { sente: string, gote: string, kifu: string | null } = { sente: 'human', gote: 'ai', kifu: null };
+  static parseArgs(args: string[]): { sente: string, gote: string, resign: boolean, kifu: string | null } | null {
+    const result: { sente: string, gote: string, resign: boolean, kifu: string | null } = { sente: 'human', gote: 'ai', resign: false, kifu: null };
     for(let i: number = 0; i < args.length; i++) {
       const arg: string = args[i];
       if(arg === '--help') {
-        console.log(Main.USAGE);
+        console.log(Main.usage());
         return null;
       }
       if(arg.startsWith('--')) {
@@ -102,13 +106,17 @@ class Main {
           if(name === '--sente') result.sente = value; else result.gote = value;
           continue;
         }
+        if(name === '--resign' && (value === 'on' || value === 'off')) {
+          result.resign = value === 'on';
+          continue;
+        }
         console.log(`オプションが正しくありません: ${arg}\n`);
-        console.log(Main.USAGE);
+        console.log(Main.usage());
         return null;
       }
       if(result.kifu !== null) {
         console.log(`棋譜ファイル名は1つだけ指定できます: ${arg}\n`);
-        console.log(Main.USAGE);
+        console.log(Main.usage());
         return null;
       }
       result.kifu = arg;
@@ -124,8 +132,10 @@ class Main {
     if(options === null) return;
     const senteName: string = (sente ?? options.sente).toLowerCase();
     const goteName: string = (gote ?? options.gote).toLowerCase();
-    this.player[0] = senteName === 'human' ? new Human() : new Sikou();
-    this.player[1] = goteName === 'human' ? new Human() : new Sikou();
+    // 投了しない設定なら、投了の評価値の差を0にする
+    const aiConfig: Partial<SikouConfig> = { resignEval: options.resign ? Sikou.RESIGN_EVAL : 0 };
+    this.player[0] = senteName === 'human' ? new Human() : new Sikou(aiConfig);
+    this.player[1] = goteName === 'human' ? new Human() : new Sikou(aiConfig);
 
     const k: Kyokumen = new Kyokumen();
     if (options.kifu === null) {
@@ -194,10 +204,15 @@ class Main {
       // 指し手を表示
       console.log(nextTe.toString());
 
+      // 投了
+      if(nextTe.isToryo()) {
+        console.log(k.teban === SENTE ? '【 先手の投了 】\n後手の勝ち\n' : '【 後手の投了 】\n先手の勝ち\n');
+        break;
+      }
+
       // 指し手が合法手に含まれない場合は反則負け
       // 入力として合法手以外を受け付けないようにする処理は
       // UI側で対応することとする（現状、非対応）
-      // 投了も不完全な対応（反則負け扱いとなる）
       if(!nextTe.contains(legalTe)) {
         console.log('合法手でない手が指されました。\n【 反則負け 】\n');
         console.log(k.teban === SENTE ? '後手の勝ち\n' : '先手の勝ち\n');

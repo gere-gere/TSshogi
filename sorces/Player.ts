@@ -20,8 +20,7 @@ class Human implements Player {
   getNextTe(k: Kyokumen): Te {
     // 指し手を格納する変数。投了で初期化済。
     // 正しい入力があれば合法手で書き換えられる。
-    const toryoPosi: Position = new Position(0, 0);
-    let te = new Te(0, toryoPosi, toryoPosi, false, Koma.EMPTY);
+    let te: Te = Te.toryo();
 
     // まずは合法手の生成
     const legalTe: Te[] = GenerateMoves.generateLegalMoves(k);
@@ -111,6 +110,9 @@ interface SikouConfig {
   // 置換表のエントリ数を2の累乗で指定する（20なら約100万エントリ、約20MB）。
   // 0以下なら置換表を使わない。置換表は対局を通して保持される。
   ttBits: number;
+  // 投了する評価値の差。探索の評価値がこの値以上のマイナスになったら投了する。
+  // 0以下なら投了しない（既定）
+  resignEval: number;
 }
 
 class Sikou implements Player {
@@ -124,8 +126,12 @@ class Sikou implements Player {
     depth: 5,
     josekiMaxTe: 40,
     tsumeDepth: 7,
-    ttBits: 20
+    ttBits: 20,
+    resignEval: 0
   };
+  // 投了する場合の評価値の差の目安（おおよそ飛角金をただで取られたくらいの駒損）。
+  // 起動時オプション --resign=on で使う
+  static readonly RESIGN_EVAL = 5000;
 
   // ---- 葉の1手詰めチェック ----
   // 探索の葉（静止探索に入る直前）で、次の2つを調べて詰みの評価値を返す。
@@ -234,6 +240,12 @@ class Sikou implements Player {
     const eva = this.negaMax(te, k, -Sikou.INFINITE, Sikou.INFINITE , 0, this.config.depth);
     if(this.leafMateCheck[0] || this.leafMateCheck[1]) {
       console.log(`（葉の1手詰め：先手 ${leafMateReason[0]}　後手 ${leafMateReason[1]}　1手詰め 呼び出し ${this.leafMateCalls}回・詰み ${this.leafMateFound}回　詰まされ 呼び出し ${this.leafMatedCalls}回・詰み ${this.leafMatedFound}回）`);
+    }
+
+    // 評価値が投了の基準以下なら投了する（詰まされる評価値も含む）
+    if(this.config.resignEval > 0 && eva <= -this.config.resignEval) {
+      console.log(`（投了：評価値 ${Math.floor(eva)}　探索時間：${Date.now() - start} ms）`);
+      return Te.toryo();
     }
 
     // 定跡（計画リスト）の手が使えるなら、そちらを優先する

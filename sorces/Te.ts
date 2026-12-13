@@ -13,6 +13,16 @@ class Te {
     this.capture = capture;
   }
 
+  // 投了を表す手を作る（駒種0、移動元・移動先とも0）
+  static toryo(): Te {
+    return new Te(0, new Position(0, 0), new Position(0, 0), false, Koma.EMPTY);
+  }
+
+  // 投了を表す手か
+  isToryo(): boolean {
+    return this.koma === 0 && this.from.suji === 0 && this.to.suji === 0;
+  }
+
   equals(te: Te): boolean {
     return (te.koma === this.koma && te.from.suji === this.from.suji &&
       te.from.dan === this.from.dan && te.to.suji === this.to.suji &&
@@ -33,6 +43,7 @@ class Te {
 
   // 手の文字列化
   toString(): string {
+    if (this.isToryo()) return '投了';
     return sujiStr[this.to.suji] + danStr[this.to.dan] + Koma.toString(this.koma)
       + (this.promote ? '成' : '') + (this.from.suji === 0 ? '打    ' : `(${sujiStr[this.from.suji] + danStr[this.from.dan]})`)
       + (this.promote ? '' : '  ');
