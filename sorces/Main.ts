@@ -201,8 +201,8 @@ class Main {
       console.log(k.toString());
 
       let nextTe: Te = k.teban === SENTE ? this.player[0].getNextTe(k) : this.player[1].getNextTe(k);
-      // 指し手を表示
-      console.log(nextTe.toString());
+      // 指し手を手数付きで表示（例：「123手目 ５三銀(５二)」）
+      console.log(`${k.tesu + 1}手目 ${nextTe.toString()}`);
 
       // 投了
       if(nextTe.isToryo()) {
